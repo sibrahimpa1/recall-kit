@@ -135,6 +135,8 @@ const under = (...bits) => h("p", { class: "under" }, bits.filter(Boolean).map((
 const facts = (rows) => h("dl", {}, rows.filter((r) => r && r[1]).map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
 const failed = (e) => h("div", { class: "empty", role: "alert" }, h("p", {}, e.message), h("p", {}, link("Try again", () => render(true))));
 const locked = () => info.read_only;
+// the fallback embedder compares words and parts of words, which is not meaning
+const closeness = () => (info.stats.embedder.startsWith("hashing") ? "Similarity" : "Meaning");
 
 let noticeTimer;
 function notice(text, action) {
@@ -394,7 +396,7 @@ const VIEWS = {
         h("span", { class: "num" }, `${value.toFixed(2)}${on ? "" : `, needs ${limit.toFixed(2)}`}`)];
       const row = (c) => h("li", { class: `item${c.outcome === "replaced" ? " old" : ""}` },
         open("memory", c.id, h("p", { class: "say" }, matched(c.content, c.words))),
-        h("div", { class: "bars" }, bar("Meaning", c.similarity, r.ranking.min_similarity, c.by_meaning), bar("Words", c.coverage, r.ranking.min_coverage, c.by_words)),
+        h("div", { class: "bars" }, bar(closeness(), c.similarity, r.ranking.min_similarity, c.by_meaning), bar("Words", c.coverage, r.ranking.min_coverage, c.by_words)),
         c.outcome === "returned"
           ? h("p", { class: "under after" }, !locked() && link("Mark as right", save(c.id)))
           : under(c.outcome === "replaced" ? (c.led_to ? "Replaced, led to the current version" : "Replaced") : why[c.outcome]));
@@ -443,7 +445,7 @@ async function memoryLeaf(at, id, asked) {
     facts([["Source", s.origin], ["Saved by", s.written_by && byName(s.written_by)], ["Saved", time(s.created)],
       ["Project", v.project && h("a", { href: address("projects", v.project) }, projectName(v.project))],
       ["Type", sentence(v.type)], ["Tags", v.tags.join(", ")], ["Confidence", String(v.confidence)],
-      ["File", h("code", {}, s.file)], ["Commit", s.commit && h("code", { title: s.commit }, s.commit.slice(0, 10))]]),
+      ["File", s.file && h("code", {}, s.file)], ["Commit", s.commit && h("code", { title: s.commit }, s.commit.slice(0, 10))]]),
     v.conflicts_with && !by && h("section", {}, h("p", {}, h("a", { href: address("review", v.id) }, "Contradicted by another memory"))),
     m.versions.length > 1 && h("section", {}, h("h2", {}, "Versions"), lineage(m)),
     seen.length > 0 && h("section", {}, h("h2", {}, "Seen by"), h("ul", { class: "lines" }, seen)));
@@ -499,10 +501,10 @@ async function forgetPlan(slot, v, cancel) {
   }));
   slot.replaceChildren(h("section", {}, h("h2", {}, "Forget"),
     h("ul", { class: "lines" }, p.versions.map((x) => h("li", { class: "say" }, x.content))),
-    h("p", { class: "small" }, `${plural(p.commits, "commit")} will be rewritten. This cannot be undone.`),
+    h("p", { class: "small" }, p.demo ? "Erased from the copy in this browser. Reset brings the sample data back." : `${plural(p.commits, "commit")} will be rewritten. This cannot be undone.`),
     p.mentions.length > 0 && h("section", {}, h("h2", {}, "Stays, but mentions it"), h("ul", { class: "lines" }, p.mentions.map((m) =>
       h("li", {}, m.where === "memory" ? h("a", { href: address("memory", m.ref) }, m.text) : `${sentence(m.where)}: ${m.text}`)))),
-    p.backups.length > 0 && h("section", {}, h("h2", {}, "Still in backups"), h("ul", { class: "lines" }, p.backups.map((b) => h("li", {}, h("code", {}, b.name))))),
+    p.backups.length > 0 && h("section", {}, h("h2", {}, "Still in backups"), h("ul", { class: "lines" }, p.backups.map((b) => h("li", {}, h("code", {}, b.name), b.sample && " (sample)")))),
     h("div", { class: "actions" }, yes, button("Cancel", cancel, "plain")), err));
 }
 
@@ -597,7 +599,7 @@ async function checksLeaf(at, asked) {
   if (at.late()) return;
   let tried = null, timer;
   const box = h("div", {});
-  const names = { min_similarity: ["Meaning needed", 0, 1, 0.01], min_coverage: ["Words needed", 0, 1, 0.05], vector_weight: ["Weight of meaning", 0, 5, 0.25] };
+  const names = { min_similarity: [`${closeness()} needed`, 0, 1, 0.01], min_coverage: ["Words needed", 0, 1, 0.05], vector_weight: [`Weight of ${closeness().toLowerCase()}`, 0, 5, 0.25] };
   const values = { ...r.ranking };
   const same = () => Object.keys(names).every((k) => values[k] === r.ranking[k]);
   const err = h("p", { class: "error", role: "alert" }), save = button("Save"), found = h("p", { class: "small" });
@@ -647,10 +649,23 @@ const layerTable = (layers) => h("table", {}, h("thead", {}, h("tr", {}, h("th",
 async function receiptLeaf(at, id, asked) {
   const r = await api(`receipts/${encodeURIComponent(id)}`);
   if (at.late()) return;
+  if (r.demo) return demoReceipt(r, asked);
   showLeaf(asked, h("p", { class: "big" }, !r.genuine ? "This receipt was changed." : !r.ok ? "Something is left." : r.complete ? "Gone everywhere." : "Gone from the store, still in a backup."),
     facts([["Receipt", h("code", {}, r.receipt)], ["Forgotten", time(r.ts)], ["Signature", r.genuine ? "Valid" : h("span", { class: "bad" }, "Does not match")]]),
     h("section", {}, h("h2", {}, "Checked just now"), layerTable(r.layers)),
     r.backups.length > 0 && h("section", {}, h("h2", {}, "Backups that still hold it"), h("ul", { class: "lines" }, r.backups.map((b) => h("li", {}, h("code", {}, b.name), h("p", { class: "quiet small" }, `${date(b.created)}. Remove it with: rk backup scrub`))))));
+}
+
+// The static demo (demo/) has no files, git or backups to search, and nothing to sign with. It says so.
+function demoReceipt(r, asked) {
+  const here = r.demo === "browser";
+  showLeaf(asked, h("p", { class: "big" }, !r.ok ? "Something is left." : here ? "Gone from this browser." : "Gone from the sample store, still in a backup."),
+    facts([["Receipt", h("code", {}, r.receipt)], ["Forgotten", time(r.ts)], ["Signature", "None, this is a demo receipt"]]),
+    h("section", {}, h("h2", {}, here ? "Checked just now" : "Checked when the sample was made"), layerTable(r.layers)),
+    here && h("section", {}, h("h2", {}, "Not searched"), h("ul", { class: "lines" },
+      h("li", {}, "Files, git history and backups. The demo has none."),
+      r.sample && h("li", {}, "The sample data this page was loaded with. Reset uses it again."))),
+    r.backups.length > 0 && h("section", {}, h("h2", {}, "Sample backups that list it"), h("ul", { class: "lines" }, r.backups.map((b) => h("li", {}, h("code", {}, b.name), h("p", { class: "quiet small" }, date(b.created)))))));
 }
 
 const VERBS = { remember: "Saved", correct: "Corrected", keep: "Settled", merge: "Merged", both: "Kept both", approve: "Approved", undo: "Undid", forget: "Forgot", access: "Changed access", check: "Added a check", "check-removed": "Removed a check", tuning: "Changed recall settings", project: "Updated a project", import: "Imported" };
@@ -673,20 +688,20 @@ const RECORDS = {
     const rows = await api("receipts");
     if (!rows.length) return { first: null, body: h("p", { class: "empty" }, "Nothing was forgotten yet.") };
     return { first: rows[0].receipt, body: h("ul", {}, rows.map((r) => h("li", { class: "item" }, open("records", r.receipt, h("p", { class: "say" }, `Forgotten ${date(r.ts)}`),
-      under(byName(r.actor), plural(r.ids.length, "memory", "memories"), h("code", {}, r.receipt)))))) };
+      under(byName(r.actor), plural(r.ids.length, "memory", "memories"), r.demo && "Demo receipt", h("code", {}, r.receipt)))))) };
   },
   async backups() {
     const rows = await api("backups");
     if (!rows.length) return { first: null, body: h("p", { class: "empty" }, "No backups yet. Make one with ", h("code", {}, "rk backup create"), ".") };
     return { first: null, body: h("ul", {}, rows.map((b) => h("li", { class: "item" }, h("div", { class: "open" }, h("p", { class: "say" }, date(b.created)),
-      under(plural(b.memories, "memory", "memories"), b.forgotten.length ? h("strong", {}, `Still holds ${b.forgotten.length} forgotten`) : null, !b.found && "File not found", h("code", {}, b.name)))))) };
+      under(plural(b.memories, "memory", "memories"), b.forgotten.length ? h("strong", {}, `Still holds ${b.forgotten.length} forgotten`) : null, !b.found && "File not found", b.sample && "Sample", h("code", {}, b.name)))))) };
   },
   async health() {
     const d = await api("health");
-    const names = { missing_from_index: "Files missing from the index", orphan_index_rows: "Index rows without a file", orphan_fts_rows: "Search rows without a file", orphan_vectors: "Vectors without a file", content_mismatch: "Index text that differs from the file", wrong_file_name: "Files with the wrong name", dangling_links: "Links to nothing", uncommitted_changes: "Changes not in git" };
+    const names = d.labels || { missing_from_index: "Files missing from the index", orphan_index_rows: "Index rows without a file", orphan_fts_rows: "Search rows without a file", orphan_vectors: "Vectors without a file", content_mismatch: "Index text that differs from the file", wrong_file_name: "Files with the wrong name", dangling_links: "Links to nothing", uncommitted_changes: "Changes not in git" };
     return { first: null, body: h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, d.ok ? "All good" : "Run rk reindex, then rk doctor"), h("th", { class: "r" }, "Found"))),
       h("tbody", {}, Object.entries(names).map(([k, label]) => h("tr", {}, h("td", {}, label), h("td", { class: `r num${d[k].length ? " bad" : ""}` }, d[k].length || "None"))),
-        h("tr", {}, h("td", {}, "Interrupted write"), h("td", { class: "r" }, d.interrupted_write ? "Yes" : "None"))))) };
+        "interrupted_write" in d && h("tr", {}, h("td", {}, "Interrupted write"), h("td", { class: "r" }, d.interrupted_write ? "Yes" : "None"))))) };
   },
 };
 

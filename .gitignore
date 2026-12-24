@@ -12,3 +12,4 @@ evals/results/*.json
 *.rkb
 followups.ics
 .recall-kit/
+demo/dist/

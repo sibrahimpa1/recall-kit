@@ -19,6 +19,7 @@ GROUPS = {
     "test_access": "Client views and masking",
     "test_tuning": "Explain and tuning",
     "test_git_upkeep": "Git upkeep and complete backups",
+    "test_demo": "Static demo matches the server",
     "test_hardening": "Security and crash safety",
     "test_semantic": "Semantic model",
 }
