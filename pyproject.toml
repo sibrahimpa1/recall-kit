@@ -1,6 +1,6 @@
 [project]
 name = "recall-kit"
-version = "0.3.0"
+version = "0.4.0"
 description = "Persistent memory and project continuity for AI agents: markdown-first, git-versioned, hybrid-indexed, shared over MCP."
 readme = "README.md"
 license = "MIT"

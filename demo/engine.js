@@ -477,7 +477,7 @@ export class Store {
   view(client) { return new View(this, client, this.s.access[client]); }
   clients() {
     const skip = new Set(this.rules.raw.not_clients);
-    return byId(uniq([...Object.keys(this.s.access), ...Object.values(this.writers()).filter((w) => !skip.has(w))]));
+    return byId(uniq([...Object.keys(this.s.access), ...Object.values(this.writers()).filter((w) => !skip.has(w)), ...this.s.reads.map((r) => r.client)]));
   }
   setAccess({ client, entry = null }) {
     return this.change(() => {
@@ -494,6 +494,40 @@ export class Store {
       this.commit();
       return view.public();
     });
+  }
+
+  // ---- who was given what, as in notices.py. No agent asks anything here, so nothing gets delivered ----
+  change_(view, row, seqs) {
+    const gone = { change: "withdrawn", id: row.id, read: row.last }, old = this.find_(row.id);
+    if (!old) return gone;
+    let now = this.head(old.id);
+    if (old.status === "retracted") {
+      const back = old.supersedes.map((i) => this.find_(i)).filter((m) => m?.status === "active");
+      if (back.length !== 1) return gone;
+      now = back[0];
+    }
+    if (now.status !== "active" || now.quarantined || view.refusal(now)) return gone;
+    if (now.id === old.id || (seqs.get(now.id) || 0) > row.seq) return null;
+    const out = { ...gone, change: "corrected", now: view.item(this.item(now)) };
+    if (!view.refusal(old)) out.was = view.redact(old.content)[0];
+    return out;
+  }
+  notices(name) {
+    const view = this.view(name), rows = this.s.reads.filter((r) => r.client === name), seqs = new Map(rows.map((r) => [r.id, r.seq]));
+    return rows.toReversed().map((r) => [r, this.change_(view, r, r.told ? new Map() : seqs)]).filter(([, c]) => c)
+      .map(([r, c]) => ({ ...c, told: r.told, text: this.find_(r.id)?.content ?? null }));
+  }
+  waiting(ids) {
+    const names = byId(uniq(this.s.reads.filter((r) => ids.includes(r.id) && !r.told).map((r) => r.client)));
+    return names.filter((n) => this.notices(n).some((c) => !c.told && ids.includes(c.id)));
+  }
+  readers(ids) {
+    const late = this.waiting(ids);
+    return Object.fromEntries(this.s.reads.filter((r) => ids.includes(r.id)).map((r) => [r.client, { id: r.id, last: r.last, times: r.times, told: r.told, waiting: late.includes(r.client) }]));
+  }
+  told(res) {
+    const old = res.superseded || res.supersedes || res.ids || [];
+    return { ...res, tells: this.waiting([old].flat()) };
   }
 
   // ---- why recall answered what it did ------------------------------------------------------------
@@ -618,7 +652,7 @@ export class Store {
   }
   plan(id) {
     const victims = this.family(id);
-    return { id, demo: true, versions: victims.map((m) => ({ id: m.id, content: m.content, status: m.status, created: m.created })), mentions: this.mentions(victims), backups: this.backups(victims.map((m) => m.id)) };
+    return { id, demo: true, versions: victims.map((m) => ({ id: m.id, content: m.content, status: m.status, created: m.created })), mentions: this.mentions(victims), backups: this.backups(victims.map((m) => m.id)), readers: byId(uniq(this.s.reads.filter((r) => victims.some((m) => m.id === r.id)).map((r) => r.client))) };
   }
   forget({ id }) {
     const victims = this.family(id);
@@ -660,7 +694,7 @@ export class Store {
     const r = this.s.receipts.find((x) => x.receipt === id);
     if (!r) throw new StoreError(`receipt '${id}' not found`);
     const layers = r.demo === "browser" ? this.look(r.ids) : r.layers, backups = this.backups(r.ids);
-    return { receipt: id, ts: r.ts, demo: r.demo || "sample", sample: r.sample ?? true, layers, backups, ok: layers.every((l) => l.ok) };
+    return { receipt: id, ts: r.ts, ids: r.ids, readers: this.readers(r.ids), demo: r.demo || "sample", sample: r.sample ?? true, layers, backups, ok: layers.every((l) => l.ok) };
   }
 
   // ---- the rest of the page ------------------------------------------------------------------------
@@ -720,15 +754,15 @@ export class Store {
   }
   memory(id, client) {
     if (client) return this.view(client).history(id);
-    const out = this.history(id), m = this.get(id);
-    return { ...out, seen_by: this.clients().map((name) => { const v = this.view(name), withheld = v.refusal(m); return { client: name, withheld, masked: withheld ? [] : v.redact(m.content)[1] }; }) };
+    const out = this.history(id), m = this.get(id), readers = this.readers(out.versions.map((v) => v.id));
+    return { ...out, seen_by: this.clients().map((name) => { const v = this.view(name), withheld = v.refusal(m); return { client: name, withheld, masked: withheld ? [] : v.redact(m.content)[1], read: readers[name] ?? null }; }) };
   }
   access() {
     const wrote = Object.values(this.writers()), named = Object.fromEntries(Object.entries(this.s.projects).map(([s, p]) => [s, p.data.name]));
     const used = [...this.find().map((m) => m.project).filter(Boolean), ...Object.values(this.s.access).flatMap((v) => v.projects || [])];
     return { projects: byId(uniq([...Object.keys(named), ...used])).map((slug) => ({ slug, name: named[slug] || slug })), clients: this.clients().map((name) => {
       const v = this.view(name), rows = v.preview();
-      return { ...v.public(), limited: name in this.s.access, sees: rows.filter((r) => !r.withheld).length, of: rows.length, wrote: wrote.filter((w) => w === name).length };
+      return { ...v.public(), limited: name in this.s.access, sees: rows.filter((r) => !r.withheld).length, of: rows.length, wrote: wrote.filter((w) => w === name).length, notices: this.notices(name) };
     }), tags: byId(uniq(this.find().flatMap((m) => m.tags))) };
   }
   health() {
@@ -773,7 +807,8 @@ export class Store {
       "access/save": "setAccess", "checks/add": "addCheck", "checks/remove": "removeCheck", tuning: "setTuning" }[path];
     if (path === "access/preview") return new View(this, body.client, body.entry).preview();
     if (!work) throw new StoreError(`${path} not found`);
-    return this[work](body);
+    const out = this[work](body);
+    return ["correct", "resolve", "approve", "forget", "undo"].includes(work) ? this.told(out) : out;
   }
 }
 

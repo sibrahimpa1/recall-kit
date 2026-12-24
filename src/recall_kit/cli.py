@@ -224,6 +224,14 @@ def undo(operation: str) -> None:
         _fail(exc)
 
 
+@app.command()
+def notices(client: Annotated[str | None, typer.Argument()] = None) -> None:
+    """Changes to memories an agent was given: what it was told, and what it hears next (told: null)."""
+    store = _store()
+    names = [client] if client else sorted({r["client"] for r in store.notices.rows()})
+    _out({n: store.notices.overview(n) for n in names})
+
+
 @app.command("log")
 def log_(limit: int = 20) -> None:
     """Recent operations: who did what, and whether it can still be undone."""

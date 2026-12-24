@@ -233,6 +233,7 @@ class Forgetter:
         return {
             "receipt": receipt,
             "ts": body["ts"],
+            "ids": ids,
             "genuine": genuine,
             "layers": layers,
             "backups": backups,

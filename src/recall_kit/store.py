@@ -32,6 +32,7 @@ from .forgetting import Forgetter, overlap
 from .gitrepo import GitBusy, GitRepo
 from .index import Index
 from .models import MEMORY_TYPES, Memory, plain, utcnow
+from .notices import Notices
 from .safety import content_hash, disagrees, screen
 
 DATA_NOTICE = (
@@ -87,6 +88,7 @@ class MemoryStore:
         self.check_dir = self.home / "checks"
         self.git = GitRepo(self.home)
         self.forgetter = Forgetter(self)
+        self.notices = Notices(self)
         self._audit_cache: tuple[int, list[dict[str, Any]]] = (-1, [])
         self._tlock = threading.RLock()
         self._depth = 0

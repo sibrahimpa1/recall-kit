@@ -268,6 +268,12 @@ tbody tr:last-child td { border-bottom: 0; }
 .who a:hover { text-decoration: underline; }
 .lines .who .badge { margin: 0; }
 .who .badge { max-width: 190px; border-radius: 14px; }
+li.news > a { color: inherit; text-decoration: none; }
+li.news > a:hover { text-decoration: underline; }
+.who .grow { flex: 1; min-width: 0; }
+.rows > .on .badge.accent { background: var(--card); }
+summary { cursor: pointer; width: fit-content; padding: 10px 0; font-weight: 550; border-radius: 8px; }
+details .lines { padding-top: 8px; }
 .well { padding: 16px; border-radius: 14px; background: var(--well); border: 1px solid var(--line); }
 .well.danger { background: var(--bad-soft); border-color: transparent; }
 .lineage { display: grid; }

@@ -117,6 +117,7 @@ def export(store: MemoryStore) -> dict[str, Any]:
             for name, b in forgetting.registry(store.home).items()
         },
         "receipts": receipts,
+        "reads": store.notices.rows(),
     }
 
 

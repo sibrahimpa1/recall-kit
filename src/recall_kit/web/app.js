@@ -61,6 +61,8 @@ function address(view, id, params) {
   for (const [k, v] of params instanceof URLSearchParams ? params : Object.entries(params || {})) if (v) q.set(k, v);
   return `#/${view}${id ? `/${encodeURIComponent(id)}` : ""}${q.size ? `?${q}` : ""}`;
 }
+// after a slow change: move on, unless the person has opened something else meanwhile
+const moveOn = (from, ...a) => { if (location.hash === from) history.replaceState(null, "", address(...a)); };
 const go = (...a) => { location.hash = address(...a); };
 function setParams(changes) {
   const at = where();
@@ -172,8 +174,11 @@ function notice(text, action) {
 }
 const undoable = (operation, then) => operation && {
   label: "Undo",
-  run: async () => { await api("undo", { operation }); notice("Undone"); await refresh(); if (then) location.hash = then; },
+  run: async () => { const r = await api("undo", { operation }); notice(`Undone${hears(r)}`); await refresh(); if (then) location.hash = then; },
 };
+const names = (list) => list.map(byName).join(", ").replace(/, ([^,]+)$/, " and $1");
+// agents that were given the old text, and hear of the change with their next question
+const hears = (r) => (r.tells?.length ? `. ${names(r.tells)} will be told` : "");
 async function refresh() { info = await api("overview"); marks = null; await render(true); }
 
 // run a change from a form in the leaf: one at a time, errors stay next to the button
@@ -453,7 +458,7 @@ const VIEWS = {
           h("div", { class: "top" }, avatar(c.client), c.limited ? badge("Limited", "accent", "lock") : badge("Full access")),
           open("agents", c.client, h("p", { class: "say" }, c.client), h("p", { class: "quiet small" }, c.sees === c.of ? "Sees everything" : `Sees ${c.sees} of ${c.of}`)),
           meter(c.of ? c.sees / c.of : 0),
-          h("p", { class: "badges" }, badge(`Saved ${c.wrote}`), (c.mask.length || c.terms.length) > 0 && badge(`Masks ${maskNames([...c.mask, ...(c.terms.length ? ["hidden"] : [])])}`))))),
+          h("p", { class: "badges" }, badge(`Saved ${c.wrote}`), late(c).length > 0 && badge(`${late(c).length} to tell`, "warn"), (c.mask.length || c.terms.length) > 0 && badge(`Masks ${maskNames([...c.mask, ...(c.terms.length ? ["hidden"] : [])])}`))))),
       };
     },
     leaf(at, id, asked) {
@@ -533,8 +538,9 @@ async function memoryLeaf(at, id, asked) {
   const s = v.source, current = m.current === v.id;
   const mine = !by && !locked();
   const slot = h("div", {});
-  const seen = (m.seen_by || []).map((c) => h("li", { class: "who" }, avatar(c.client), h("a", { href: address("agents", c.client) }, c.client),
-    c.withheld ? badge(`Hidden: ${c.withheld}`) : c.masked.length ? badge(`Masked: ${maskNames(c.masked)}`, "warn") : badge("Sees it", "good")));
+  const seen = (m.seen_by || []).map((c) => h("li", { class: "who" }, avatar(c.client), h("div", { class: "grow" }, h("a", { href: address("agents", c.client) }, c.client),
+      c.read && h("p", { class: "quiet small" }, `Read ${date(c.read.last).slice(0, -5)}`)),
+    c.read?.waiting ? badge("Has an old version", "warn") : c.withheld ? badge(`Hidden: ${c.withheld}`) : c.masked.length ? badge(`Masked: ${maskNames(c.masked)}`, "warn") : badge("Sees it", "good")));
   const actions = () => slot.replaceChildren(...(mine ? [h("div", { class: "actions" },
     current && button("Correct", () => slot.replaceChildren(correctForm(v, actions)), "primary", "pencil"),
     button("Forget", () => forgetPlan(slot, v, actions), "", "eraser"))] : []));
@@ -567,26 +573,28 @@ function correctForm(v, cancel) {
   const reason = h("input", { type: "text" });
   setTimeout(() => text.focus());
   return h("section", {}, form("Save correction", [field("New text", text), field("Source", source), field("Reason (optional)", reason)], async () => {
-    const r = await api("correct", { id: v.id, content: text.value, source: source.value, reason: reason.value });
-    await saved(r, "Corrected", address("memory", v.id));
+    const from = location.hash, r = await api("correct", { id: v.id, content: text.value, source: source.value, reason: reason.value });
+    await saved(r, "Corrected", address("memory", v.id), from);
   }, { cancel }));
 }
-async function saved(r, done, back) {
+async function saved(r, done, back, from) {
   const said = {
     duplicate: "Already saved", unchanged: "Nothing to change", rejected_stale: "That is an older version of something newer", quarantined: "Held back for review",
     rejected_forgotten: r.message && sentence(r.message),
   }[r.status];
   await refresh();
-  if (r.status === "quarantined") go("review", r.id);
-  else if (r.id) go("memory", r.id);
+  if (r.id) { if (location.hash === from) go(r.status === "quarantined" ? "review" : "memory", r.id); }
   else if (said) throw new Error(said);
-  notice(said || (r.conflicts ? "Saved. It contradicts another memory" : done), r.operation && undoable(r.operation, back));
+  notice(said || (r.conflicts ? "Saved. It contradicts another memory" : done) + hears(r), r.operation && undoable(r.operation, back));
 }
 function newMemory(asked) {
   const text = h("textarea", { required: true }), source = h("input", { type: "text", required: true, placeholder: "Call, 12 December" });
   const type = select("fact", info.types.map((t) => [t, sentence(t)])), project = select("", [["", "None"], ...info.projects.map((p) => [p.slug, p.name])]);
   showLeaf(asked, h("div", { class: "top" }, chip("Add memory", "plus")), form("Save", [field("Text", text), field("Source", source), field("Type", type), field("Project", project)],
-    async () => saved(await api("remember", { content: text.value, source: source.value, type: type.value, project: project.value || null }), "Saved", address("memory"))));
+    async () => {
+      const from = location.hash, r = await api("remember", { content: text.value, source: source.value, type: type.value, project: project.value || null });
+      await saved(r, "Saved", address("memory"), from);
+    }));
   text.focus();
 }
 async function forgetPlan(slot, v, cancel) {
@@ -595,16 +603,17 @@ async function forgetPlan(slot, v, cancel) {
   const err = h("p", { class: "error", role: "alert" });
   const yes = button(p.versions.length > 1 ? `Forget all ${p.versions.length} versions` : "Forget for good", null, "danger");
   yes.addEventListener("click", submit(yes, err, async () => {
-    const r = await api("forget", { id: v.id });
-    history.replaceState(null, "", address("records", r.receipt));
+    const from = location.hash, r = await api("forget", { id: v.id });
+    moveOn(from, "records", r.receipt);
     await refresh();
-    notice(r.status === "forgotten" ? "Forgotten" : "Something is left. See the receipt");
+    notice(r.status === "forgotten" ? `Forgotten${hears(r)}` : "Something is left. See the receipt");
   }));
   slot.replaceChildren(h("section", { class: "well danger" }, h("h2", {}, "Forget"),
     h("ul", { class: "lines" }, p.versions.map((x) => h("li", { class: "say" }, x.content))),
     h("p", { class: "small quiet" }, p.demo ? "Erased from the copy in this browser. Reset brings the sample data back." : `${plural(p.commits, "commit")} will be rewritten. This cannot be undone.`),
     p.mentions.length > 0 && h("section", {}, h("h2", {}, "Stays, but mentions it"), h("ul", { class: "lines" }, p.mentions.map((m) =>
       h("li", {}, m.where === "memory" ? h("a", { href: address("memory", m.ref) }, m.text) : `${sentence(m.where)}: ${m.text}`)))),
+    p.readers.length > 0 && h("section", {}, h("h2", {}, "Will be told to drop it"), h("p", {}, names(p.readers))),
     p.backups.length > 0 && h("section", {}, h("h2", {}, "Still in backups"), h("ul", { class: "lines" }, p.backups.map((b) => h("li", {}, h("code", {}, b.name), b.sample && " (sample)")))),
     h("div", { class: "actions" }, yes, button("Cancel", cancel)), err));
 }
@@ -626,10 +635,10 @@ function settleLeaf(g, asked) {
     const body = pick === "both" ? { ids: g.ids, action: "both" }
       : pick === "merge" ? { ids: g.ids, action: "merge", content: text.value, source: source.value }
       : { ids: g.ids, action: "keep", keep: pick };
-    const r = await api("resolve", body);
-    history.replaceState(null, "", address("review"));
+    const from = location.hash, r = await api("resolve", body);
+    moveOn(from, "review");
     await refresh();
-    notice("Settled", undoable(r.operation, address("review", g.ids[0])));
+    notice(`Settled${hears(r)}`, undoable(r.operation, address("review", g.ids[0])));
   });
   f.addEventListener("change", () => { extra.hidden = chosen() !== "merge"; });
   showLeaf(asked, h("div", { class: "top" }, chip("Which is right?", "scale")), locked() ? [...f.querySelectorAll(".pick .say")] : f,
@@ -640,10 +649,10 @@ function heldLeaf(m, asked) {
   const err = h("p", { class: "error", role: "alert" }), slot = h("div", {});
   const ok = button("Approve", null, "", "check");
   ok.addEventListener("click", submit(ok, err, async () => {
-    const r = await api("approve", { id: m.id });
-    history.replaceState(null, "", address("review"));
+    const from = location.hash, r = await api("approve", { id: m.id });
+    moveOn(from, "review");
     await refresh();
-    notice("Approved", undoable(r.operation, address("review", m.id)));
+    notice(`Approved${hears(r)}`, undoable(r.operation, address("review", m.id)));
   }));
   const actions = () => slot.replaceChildren(h("div", { class: "actions" }, button("Forget", () => forgetPlan(slot, m, actions), "primary", "eraser"), ok), err);
   showLeaf(asked, h("div", { class: "top" }, tile("lock", "warn"), badge(reason(m.quarantine_reason), "warn")), h("p", { class: "big" }, m.content), slot,
@@ -652,6 +661,15 @@ function heldLeaf(m, asked) {
   if (!locked()) actions();
 }
 
+const late = (c) => c.notices.filter((n) => !n.told);
+function news(c) {
+  const row = (n) => h("li", { class: "say news" }, n.now ? h("a", { href: address("memory", n.now.id) }, n.was ? changed(n.was, n.now.content) : n.now.content)
+    : n.text ? h("a", { href: address("memory", n.id) }, n.text) : "Forgotten memory",
+  h("p", { class: "quiet small" }, [n.now ? "Corrected" : n.text ? "No longer shown to it" : "Withdrawn", `read ${date(n.read)}`, n.told && `told ${date(n.told)}`].filter(Boolean).join(", ")));
+  const todo = late(c), done = c.notices.filter((n) => n.told);
+  return [todo.length > 0 && h("section", { class: "well" }, h("h2", {}, "Hears with its next question"), h("ul", { class: "lines" }, todo.map(row))),
+    done.length > 0 && h("details", {}, h("summary", {}, `Told before: ${done.length}`), h("ul", { class: "lines" }, done.map(row)))];
+}
 function agentLeaf(c, { tags, projects: known }, asked) {
   const group = (legend, boxes) => h("fieldset", { class: "field" }, h("legend", {}, legend), h("div", { class: "row" }, boxes));
   const box = (name, value, on, label = value) => tick(label, on, { name, value });
@@ -662,7 +680,7 @@ function agentLeaf(c, { tags, projects: known }, asked) {
     projects: picked("later").length ? null : picked("project"), unfiled: picked("unfiled").length > 0, types: orNull(picked("type"), info.types.length),
     hide_tags: picked("tag"), mask: picked("mask"), terms: words.value.split(",").map((w) => w.trim()).filter(Boolean),
   });
-  const { client, limited, sees, of, wrote, ...before } = c;
+  const { client, limited, sees, of, wrote, notices, ...before } = c;
   const shown = h("ul", { class: "lines" }), title = h("h2", {}, "What it gets");
   const preview = async () => {
     try {
@@ -697,7 +715,7 @@ function agentLeaf(c, { tags, projects: known }, asked) {
   });
   f.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(preview, 200); });
   if (locked()) f.querySelectorAll("input, button").forEach((i) => { i.disabled = true; });
-  showLeaf(asked, h("div", { class: "who title" }, avatar(client), h("h2", { class: "big" }, client)), f, !locked() && h("section", {}, title, shown));
+  showLeaf(asked, h("div", { class: "who title" }, avatar(client), h("h2", { class: "big" }, client)), news(c), f, !locked() && h("section", {}, title, shown));
   preview();
 }
 
@@ -753,13 +771,18 @@ async function checksLeaf(at, asked) {
 
 const layerTable = (layers) => h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Where"), h("th", { class: "r" }, "Searched"), h("th", { class: "r" }, "Found"))),
   h("tbody", {}, layers.map((l) => h("tr", {}, h("td", {}, l.name), h("td", { class: "r num" }, `${l.looked_at.toLocaleString("en-GB")} ${l.unit}`), h("td", { class: "r" }, l.found.length ? badge(`${l.found.length} found`, "bad") : badge("None", l.ok ? "good" : "bad"))))));
+function hadIt(r) {
+  const rows = Object.entries(r.readers);
+  return rows.length > 0 && h("section", {}, h("h2", {}, "Agents that had read it"), h("ul", { class: "lines" }, rows.map(([name, x]) =>
+    h("li", { class: "who" }, avatar(name), h("a", { href: address("agents", name) }, name), x.told ? badge(`Told ${date(x.told)}`, "good") : badge("Not told yet", "warn")))));
+}
 async function receiptLeaf(at, id, asked) {
   const r = await api(`receipts/${encodeURIComponent(id)}`);
   if (at.late()) return;
   if (r.demo) return demoReceipt(r, asked);
   showLeaf(asked, h("div", { class: "top" }, tile("shield-check", r.genuine && r.ok ? "good" : "bad")), h("p", { class: "big" }, !r.genuine ? "This receipt was changed." : !r.ok ? "Something is left." : r.complete ? "Gone everywhere." : "Gone from the store, still in a backup."),
     facts([["Receipt", h("code", {}, r.receipt)], ["Forgotten", time(r.ts)], ["Signature", r.genuine ? badge("Valid", "good") : badge("Does not match", "bad")]]),
-    h("section", {}, h("h2", {}, "Checked just now"), layerTable(r.layers)),
+    h("section", {}, h("h2", {}, "Checked just now"), layerTable(r.layers)), hadIt(r),
     r.backups.length > 0 && h("section", {}, h("h2", {}, "Backups that still hold it"), h("ul", { class: "lines" }, r.backups.map((b) => h("li", {}, h("code", {}, b.name), h("p", { class: "quiet small" }, `${date(b.created)}. Remove it with: rk backup scrub`))))));
 }
 
@@ -768,7 +791,7 @@ function demoReceipt(r, asked) {
   const here = r.demo === "browser";
   showLeaf(asked, h("div", { class: "top" }, tile("shield-check", r.ok ? "" : "bad"), badge("Demo receipt", "accent")), h("p", { class: "big" }, !r.ok ? "Something is left." : here ? "Gone from this browser." : "Gone from the sample store, still in a backup."),
     facts([["Receipt", h("code", {}, r.receipt)], ["Forgotten", time(r.ts)], ["Signature", "None, this is a demo receipt"]]),
-    h("section", {}, h("h2", {}, here ? "Checked just now" : "Checked when the sample was made"), layerTable(r.layers)),
+    h("section", {}, h("h2", {}, here ? "Checked just now" : "Checked when the sample was made"), layerTable(r.layers)), hadIt(r),
     here && h("section", {}, h("h2", {}, "Not searched"), h("ul", { class: "lines" },
       h("li", {}, "Files, git history and backups. The demo has none."),
       r.sample && h("li", {}, "The sample data this page was loaded with. Reset uses it again."))),
@@ -792,7 +815,7 @@ const RECORDS = {
       h("tbody", {}, rows.map((e) => h("tr", {},
         h("td", {}, h("span", { class: "what" }, tile(ACTION_ICONS[e.action] || "activity"), h("span", {}, e.receipt ? h("a", { href: address("records", e.receipt) }, "Forgot") : e.ids?.length && e.ids[0].startsWith("mem_") ? h("a", { href: address("memory", e.ids[0]) }, VERBS[e.action] || sentence(e.action)) : e.action === "project" ? h("a", { href: address("projects", e.ids[0]) }, VERBS.project) : VERBS[e.action] || sentence(e.action.replaceAll("-", " ")), e.client && ` for ${e.client}`, e.times && `, ${e.times} times`, text.has(e.ids?.[0]) && h("span", { class: "under" }, text.get(e.ids[0]))))),
         h("td", {}, byName(e.actor)), h("td", { class: "num" }, h("span", { title: time(e.ts) }, date(e.ts))),
-        h("td", { class: "r" }, e.undoable && !locked() ? link("Undo", async () => { try { await api("undo", { operation: e.op }); await refresh(); notice("Undone"); } catch (err) { notice(err.message); } }) : e.blocked === "already undone" ? badge("Undone") : null)))))))};
+        h("td", { class: "r" }, e.undoable && !locked() ? link("Undo", async () => { try { const r = await api("undo", { operation: e.op }); await refresh(); notice(`Undone${hears(r)}`); } catch (err) { notice(err.message); } }) : e.blocked === "already undone" ? badge("Undone") : null)))))))};
   },
   async receipts() {
     const rows = await api("receipts");

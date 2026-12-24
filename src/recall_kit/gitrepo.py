@@ -27,7 +27,7 @@ _ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
 }
 
-GITIGNORE = "index.sqlite\nindex.sqlite-*\n.lock\n.journal\n.forget-key\nbackups.json\n*.rkb\n*.part\n*.tmp\n"
+GITIGNORE = "index.sqlite\nindex.sqlite-*\n.lock\n.journal\n.forget-key\nbackups.json\n*.rkb\n*.part\n*.tmp\nreads.sqlite*\n"
 TIMEOUT = 60  # seconds; no single read or commit should ever take this long
 REWRITE_TIMEOUT = 900
 LOOSE_LIMIT = 2000  # loose objects before `commit` packs them

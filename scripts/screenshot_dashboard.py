@@ -18,6 +18,7 @@ SHOTS = {
     "time-travel": "#/memory?as=2026-11-12",
     "review": "#/review",
     "agents": "#/agents/codex",
+    "notices": "#/agents/claude-code",
     "recall": "#/recall?q=how%20long%20does%20the%20candle%20company%20have%20to%20settle%20a%20bill%3F",
     "receipt": "#/records/receipts",
 }

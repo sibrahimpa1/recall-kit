@@ -27,6 +27,7 @@ import yaml
 
 from .index import STOPWORDS
 from .models import MEMORY_TYPES, Memory
+from .notices import quietly
 from .projects import ProjectBoard
 from .safety import fold
 from .store import MemoryStore, StoreError
@@ -264,7 +265,8 @@ class ClientStore:
     """The store as one client sees it. Something outside the view behaves exactly like something
     that does not exist, so ids and keys cannot be probed."""
 
-    def __init__(self, store: MemoryStore, view: View, actor: str) -> None:
+    def __init__(self, store: MemoryStore, view: View, actor: str, *, track: bool = False) -> None:
+        self.track = track  # a real client, not the owner looking through its eyes
         self.store, self.view, self.actor = store, view, actor
 
     # ---- helpers ------------------------------------------------------------
@@ -322,6 +324,29 @@ class ClientStore:
                     " value; ask the user to make this change"
                 )
 
+    def _given(self, items: Iterable[dict[str, Any]]) -> None:
+        if self.track:
+            ids = [i["id"] for i in items if i.get("status") == "active" and "changed_since" not in i]
+            quietly(self.store.notices.record, self.view.client, ids)
+
+    def _news(self) -> dict[str, Any]:
+        return (self.track and quietly(self.store.notices.deliver, self)) or {}
+
+    def updates(self, *, again: bool = False) -> dict[str, Any]:
+        """What changed among the memories this client was given."""
+        found = self._news()
+        if again:
+            return {"updates": self.store.notices.pending(self, again=True)}
+        return {"updates": [], **found}
+
+    def undo(self, operation: str, *, own_only: bool = True) -> dict[str, Any]:
+        res = self.store.undo(operation, actor=self.actor, own_only=own_only)
+        if self.track:  # it did this itself, so it is no news
+            quietly(self.store.notices.tell, self.view.client, res["ids"])
+            back = [m for i in res["ids"] if (m := self.store._try(i)) and self._may_see(i)]
+            self._given([{"id": m.id, "status": m.status} for m in back])
+        return res
+
     # ---- memories -------------------------------------------------------------
     def recall(self, query: str, *, k: int = 5, **kw: Any) -> dict[str, Any]:
         asked = query
@@ -338,20 +363,26 @@ class ClientStore:
                     res = {**res, "results": []}
         res["query"] = asked
         res["results"] = [self._item(r) for r in res["results"]]
+        res |= self._news()
+        if not kw.get("as_of"):  # an answer about the past is not what the client believes now
+            self._given(res["results"])
         return res
 
     def history(self, mem_id: str) -> dict[str, Any]:
         self._visible(mem_id)
         h = self.store.history(mem_id, include_quarantined=False)
         h["versions"] = [self._item(v) for v in h["versions"] if self._may_see(v["id"])]
+        self._given(h["versions"])
         return h
 
     def conflicts(self) -> list[dict[str, Any]]:
-        return [
+        out = [
             self.view.redact_tree({**c, "newer": self._item(c["newer"]), "older": self._item(c["older"])})
             for c in self.store.conflicts()
             if self._may_see(c["newer"]["id"]) and self._may_see(c["older"]["id"])
         ]
+        self._given([c[side] for c in out for side in ("newer", "older")])
+        return out
 
     def remember(self, content: str, **kw: Any) -> dict[str, Any]:
         probe = Memory("", kw.get("type", "fact"), content, "", "", "", tags=kw.get("tags") or [])
@@ -367,6 +398,8 @@ class ClientStore:
             return {"status": res["status"], "message": "nothing was saved"}
         if "current" in res and not self._may_see(res["current"]["id"]):
             del res["current"]
+        if res["status"] in ("created", "duplicate"):
+            self._given([{"id": res["id"], "status": "active"}])
         return self._own_conflicts(res)
 
     def _own_conflicts(self, res: dict[str, Any]) -> dict[str, Any]:
@@ -381,13 +414,17 @@ class ClientStore:
         self._visible(mem_id)
         self.sendable(content, kw.get("source"), kw.get("reason"))
         res = self.store.correct(mem_id, content, actor=self.actor, **kw)
+        if res["status"] == "corrected":
+            self._given([{"id": res["id"], "status": "active"}])
         return self._own_conflicts(res)
 
     def resolve(self, ids: list[str], action: str, **kw: Any) -> dict[str, Any]:
         for i in ids:
             self._visible(i)
         self.sendable(kw.get("content"), kw.get("source"), kw.get("reason"))
-        return self.store.resolve(ids, action, actor=self.actor, **kw)
+        res = self.store.resolve(ids, action, actor=self.actor, **kw)
+        self._given([{"id": res["id"], "status": "active"}] if "id" in res else [])
+        return res
 
     def _forgettable(self, mem_id: str) -> None:
         self._visible(mem_id)
@@ -408,6 +445,8 @@ class ClientStore:
     def forget(self, mem_id: str) -> dict[str, Any]:
         self._forgettable(mem_id)
         res = self.store.forget(mem_id, actor=self.actor)
+        if self.track:
+            quietly(self.store.notices.tell, self.view.client, res["ids"])
         for ref in ("mentions", "backups"):
             if self.view.limited:
                 res.pop(ref, None)
@@ -443,7 +482,9 @@ class ClientStore:
             raise
         for part in ("recent_decisions", "context"):
             brief[part] = [self._item(d) for d in brief[part]]
-        return self.view.redact_tree(brief)
+        brief = {**self.view.redact_tree(brief), **self._news()}
+        self._given([*brief["recent_decisions"], *brief["context"]])
+        return brief
 
     def daily_brief(self, today: Any = None) -> dict[str, Any]:
         from . import admin

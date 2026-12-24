@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from . import backup, tuning
-from .access import Views
+from .access import ClientStore, Views
 from .projects import ProjectBoard
 from .store import MemoryStore, StoreError
 
@@ -41,6 +41,23 @@ def writer(source: str) -> str:
     return "claude-code"
 
 
+def save(store: MemoryStore, content: str, source: str, **kw: Any) -> str:
+    """Saved by the client the source names, which has the text from then on."""
+    res = store.remember(content, source=source, actor=writer(source), **kw)
+    if res["status"] != "quarantined":
+        store.notices.record(writer(source), [res["id"]])
+    return res["id"]
+
+
+def ask(store: MemoryStore, client: str, *, about: str | None = None, project: str | None = None) -> None:
+    """A question by one of the sample clients. The answer tells it what changed since the last one."""
+    mem = ClientStore(store, Views(store).get(client), client, track=True)
+    if project:
+        mem.resume(project)
+    if about:
+        mem.recall(about, k=3)
+
+
 def seed(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
     if reset:
         home = store.home
@@ -51,9 +68,8 @@ def seed(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
     ids: list[str] = []
 
     def remember(content: str, source: str, **kw: Any) -> str:
-        res = store.remember(content, source=source, actor=writer(source), **kw)
-        ids.append(res["id"])
-        return res["id"]
+        ids.append(save(store, content, source, **kw))
+        return ids[-1]
 
     with at("2026-10-12T09:00:00.000Z"):
         remember(
@@ -220,25 +236,28 @@ def demo(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
     board = ProjectBoard(store)
     by_text = {m.content: m.id for m in store.all()}
 
-    def save(content: str, source: str, **kw: Any) -> str:
-        return store.remember(content, source=source, actor=writer(source), **kw)["id"]
+    def saved(content: str, source: str, **kw: Any) -> str:
+        return save(store, content, source, **kw)
 
     with at("2026-11-11T08:50:00.000Z"):
-        save(
+        saved(
             "Ines Marlow's direct line is +44 20 7946 0958; her address is ines@tallow-tide.example.",
             "email signature, read in Claude Desktop, 2026-11-11",
             tags=["client", "contact"],
         )
-        save(
+        saved(
             "The studio door code is 7731-KESTREL until the lock is changed.",
             "user in Claude Desktop, 2026-11-11",
             tags=["private"],
         )
         board.close_item("northwind-relaunch", "f1", actor="claude-code")
+    with at("2026-11-11T15:10:00.000Z"):
+        ask(store, "claude-desktop", about="studio door code")
+        ask(store, "codex", about="weekly sync with Northwind", project="northwind-relaunch")
     with at("2026-11-12T02:15:00.000Z"):
         backup.create(store.home, store.home / "backups", passphrase=DEMO_PASSPHRASE)
     with at("2026-11-13T13:20:00.000Z"):
-        photos = save(
+        photos = saved(
             "Northwind product photos are delivered as 2000 px JPEG files on a white background.",
             "user in Codex, 2026-11-13",
             project="northwind-relaunch",
@@ -248,21 +267,21 @@ def demo(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
             "northwind-relaunch", "next_step", "Import the product photos into staging", actor="codex"
         )
     with at("2026-11-17T09:05:00.000Z"):
-        tablet = save(
+        tablet = saved(
             "The Northwind collection page must load in under 2 seconds on a mid-range phone.",
             "planning call, 2026-11-17",
             project="northwind-relaunch",
             type="decision",
             rationale="Two thirds of their visitors are on phones.",
         )
-        save(
+        saved(
             "Northwind Bikes pays a fixed fee of 6,400 EUR for the relaunch, half of it up front.",
             "signed offer, 2026-11-17",
             project="northwind-relaunch",
             tags=["billing"],
         )
     with at("2026-11-19T16:30:00.000Z"):
-        save(
+        saved(
             "Encrypted backups of the VPS run nightly at 02:15.",
             "VPS agent, cron report 2026-11-19",
             project="vps-hardening",
@@ -271,6 +290,9 @@ def demo(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
         board.close_item("vps-hardening", "f1", actor="vps-agent")
         board.close_item("vps-hardening", "n1", actor="vps-agent")
         board.upsert("vps-hardening", note="restore drill passed, SSH is keys only", actor="vps-agent")
+    with at("2026-11-20T08:00:00.000Z"):
+        ask(store, "vps-agent", project="vps-hardening")
+        ask(store, "claude-code", project="northwind-relaunch")
     with at("2026-11-23T10:10:00.000Z"):
         store.correct(
             tablet,
@@ -279,7 +301,7 @@ def demo(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
             reason="2 seconds is not reachable with their review widget",
             actor="codex",
         )
-        save(
+        saved(
             "Northwind wants release notes as a short bulleted list, in English.",
             "user in Codex, 2026-11-23",
             type="preference",
@@ -288,8 +310,10 @@ def demo(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
     with at("2026-11-26T15:45:00.000Z"):
         code = next(i for m, i in {m.content: m.id for m in store.all()}.items() if "KESTREL" in m)
         store.forget(code, actor="you")
+    with at("2026-11-27T09:40:00.000Z"):
+        ask(store, "claude-desktop", about="working hours")
     with at("2026-11-30T09:00:00.000Z"):
-        save(
+        saved(
             "Encrypted backups of the VPS run nightly at 03:30.",
             "user in Claude Code, 2026-11-30",
             project="vps-hardening",
@@ -305,16 +329,18 @@ def demo(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
         )
         board.add_item("tallow-newsletter", "next_step", "Draft the January issue", actor="claude-desktop")
     with at("2026-12-04T11:25:00.000Z"):
-        save(
+        saved(
             "The Tallow & Tide newsletter goes out on the first Tuesday of the month.",
             "user in Claude Desktop, 2026-12-04",
             project="tallow-newsletter",
         )
-        jpeg = save(
+        jpeg = saved(
             "Northwind product photos are delivered as 1600 px JPEG files on a white background.",
             "photographer's email, read in Codex, 2026-12-04",
             project="northwind-relaunch",
         )
+    with at("2026-12-05T10:30:00.000Z"):
+        ask(store, "claude-code", about="main contact at Tallow & Tide")
     with at("2026-12-07T17:15:00.000Z"):
         merged = store.resolve(
             [photos, jpeg],
@@ -326,7 +352,7 @@ def demo(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
     with at("2026-12-07T17:40:00.000Z"):
         store.undo(merged["operation"], actor="you")
     with at("2026-12-10T10:00:00.000Z"):
-        save(
+        saved(
             "The Tallow & Tide newsletter goes out on the first Thursday of the month.",
             "email from Ines Marlow, read in Claude Desktop, 2026-12-10",
             project="tallow-newsletter",
@@ -345,6 +371,8 @@ def demo(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
             source="pasted from an email, 2026-12-10",
             actor="claude-desktop",
         )
+    with at("2026-12-11T14:20:00.000Z"):
+        ask(store, "codex", project="northwind-relaunch")
     with at("2026-12-14T09:30:00.000Z"):
         board.add_item(
             "northwind-relaunch",

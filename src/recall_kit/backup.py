@@ -37,6 +37,7 @@ from .review import read_jsonl
 
 MAGIC = b"RKBACKUP1"
 EXCLUDE = {"index.sqlite", "index.sqlite-wal", "index.sqlite-shm", ".lock", ".journal"}
+EXCLUDE |= {"reads.sqlite", "reads.sqlite-journal"}  # who was given what belongs to this computer
 
 PAUSES = (0.2, 0.6, 1.8)  # seconds before another try
 
@@ -309,8 +310,10 @@ def _unpack(
 
 
 def _carry_over(target: Path, sources: list[Path]) -> None:
-    """Tombstones, receipts and the key that signs them outlive a restore."""
+    """Tombstones, receipts, the key that signs them and the read log outlive a restore."""
     for src in sources:
+        if (src / "reads.sqlite").is_file():  # so that agents hear of what the restore changes
+            shutil.copy2(src / "reads.sqlite", target / "reads.sqlite")
         marks = src / "tombstones.jsonl" if src.is_dir() else src
         if not marks.is_file():
             if src.is_dir():

@@ -61,7 +61,8 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
         return ClientStore(store, Views(store).get(name), name) if name else None
 
     def clients() -> list[str]:
-        return sorted({*Views(store).all(), *(set(store.written_by().values()) - NOT_CLIENTS)})
+        wrote = set(store.written_by().values()) - NOT_CLIENTS
+        return sorted({*Views(store).all(), *wrote, *(r["client"] for r in store.notices.rows())})
 
     def overview(_: Request) -> Any:
         brief = admin.daily_brief(store)
@@ -132,11 +133,13 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
             return view.history(mem_id)
         out = store.history(mem_id)
         m = store.get(mem_id)
+        readers = store.notices.readers([v["id"] for v in out["versions"]])
         seen_by = []
         for name in clients():
             v = Views(store).get(name)
             masked = [] if v.refusal(m) else v.redact(m.content)[1]
-            seen_by.append({"client": name, "withheld": v.refusal(m), "masked": masked})
+            row = {"client": name, "withheld": v.refusal(m), "masked": masked}
+            seen_by.append({**row, "read": readers.get(name)})
         return {**out, "seen_by": seen_by}
 
     def _held() -> list[dict[str, Any]]:
@@ -175,6 +178,7 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
                     "sees": sees,
                     "of": len(rows),
                     "wrote": wrote.get(name, 0),
+                    "notices": store.notices.overview(name),
                 }
             )
         named = {p["slug"]: p["name"] for p in ProjectBoard(store).list()}
@@ -208,13 +212,16 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
         return tuning.Bench(store).suggest()
 
     def plan(request: Request) -> Any:
-        return store.forget_plan(request.path_params["mem_id"])
+        out = store.forget_plan(request.path_params["mem_id"])
+        rows = store.notices.rows(ids=[v["id"] for v in out["versions"]])
+        return {**out, "readers": sorted({r["client"] for r in rows})}
 
     def receipts(_: Request) -> Any:
         return store.forgetter.list_receipts()
 
     def receipt(request: Request) -> Any:
-        return store.forgetter.verify(request.path_params["receipt"])
+        out = store.forgetter.verify(request.path_params["receipt"])
+        return {**out, "readers": store.notices.readers(out["ids"])}
 
     def backups(_: Request) -> Any:
         gone = {r["id"] for r in store.forgetter.buried()}
@@ -233,6 +240,11 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
         return store.doctor()
 
     # ---- changing -------------------------------------------------------------
+    def told(res: dict[str, Any]) -> dict[str, Any]:
+        """Which agents have the old version and will hear of this with their next question."""
+        old = res.get("superseded") or res.get("supersedes") or res.get("ids") or []
+        return {**res, "tells": store.notices.waiting([old] if isinstance(old, str) else old)}
+
     def set_access(client: str, entry: dict | None = None) -> Any:
         views = Views(store)
         if entry is None:
@@ -257,23 +269,23 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
     def correct(id: str, content: str, source: str, reason: str | None = None) -> Any:
         if store.get(id).status == "superseded":  # changed in another tab or by an agent since
             raise StoreError("this was changed since you opened it; look at the current version first")
-        return store.correct(id, content, source=source, reason=reason or None, actor=OWNER)
+        return told(store.correct(id, content, source=source, reason=reason or None, actor=OWNER))
 
     def resolve(
         ids: list, action: str, keep: str | None = None, content: str | None = None, source: str | None = None
     ) -> Any:
         if not all(isinstance(i, str) for i in ids):
             raise StoreError("ids must be text")
-        return store.resolve(ids, action, keep=keep, content=content, source=source, actor=OWNER)
+        return told(store.resolve(ids, action, keep=keep, content=content, source=source, actor=OWNER))
 
     def approve(id: str) -> Any:
-        return store.approve(id, actor=OWNER)
+        return told(store.approve(id, actor=OWNER))
 
     def forget(id: str) -> Any:
-        return store.forget(id, actor=OWNER)
+        return told(store.forget(id, actor=OWNER))
 
     def undo(operation: str) -> Any:
-        return store.undo(operation, actor=OWNER)
+        return told(store.undo(operation, actor=OWNER))
 
     def add_check(query: str, expect: str | None = None) -> Any:
         return tuning.add_check(store, query, expect, actor=OWNER)

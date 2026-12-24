@@ -388,6 +388,7 @@ def test_after_forgetting_both_sides_agree_on_what_is_left(built, tmp_path: Path
     assert [v["content"] for v in page[0]["ok"]["versions"]] == [v["content"] for v in plan["versions"]]
     assert page[0]["ok"]["mentions"] == plan["mentions"]
     assert [b["name"] for b in page[0]["ok"]["backups"]] == [b["name"] for b in plan["backups"]]
+    assert "claude-code" in page[0]["ok"]["readers"]
     assert page[1]["ok"]["ids"] == done["ids"] and page[1]["ok"]["status"] == "forgotten"
 
     def receiptless(value: Any) -> Any:
