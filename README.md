@@ -6,6 +6,8 @@ file with a source and a git history, and a person can see, correct, limit or er
 [![CI](https://github.com/sibrahimpa1/recall-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/sibrahimpa1/recall-kit/actions/workflows/ci.yml)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue) ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
+**[Open the live demo](https://sibrahimpa1.github.io/recall-kit/)**. It runs in your browser with made-up data. Nothing you type leaves it.
+
 ![Memory: the timeline on the left, one memory with its source, versions and readers on the right](docs/img/memory.png)
 
 All names, companies and dates in this repo and its demo are made up.
@@ -162,7 +164,13 @@ not been run for this repo, and CI skips it without a key.
 
 ```bash
 uv sync --all-extras
-uv run ruff check src tests && uv run mypy && uv run pytest
+uv run ruff check src tests demo && uv run mypy && uv run pytest   # the demo tests need Node
+uv run python demo/build.py                                        # the live demo, in demo/dist
 ```
+
+The demo is the same page with a browser version of the store in [`demo/`](demo/). Its data comes from
+`rk demo`, and [`tests/test_demo.py`](tests/test_demo.py) compares its answers with the server's. It searches
+with the hashing embedder, not the semantic model. It has no files, git history or backups, so its deletion
+receipts cover only the browser's copy and are not signed.
 
 Built by [Senka Ibrahimpašić](https://github.com/sibrahimpa1). [MIT License](LICENSE).

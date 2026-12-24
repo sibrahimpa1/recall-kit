@@ -30,8 +30,8 @@ jobs:
           key: fastembed-all-MiniLM-L6-v2
       - name: Lint
         run: |
-          uv run ruff check src tests evals scripts
-          uv run ruff format --check src tests evals scripts
+          uv run ruff check src tests evals scripts demo
+          uv run ruff format --check src tests evals scripts demo
       - name: Type check
         run: uv run mypy
       - name: Continuity suite (fresh process per session)
@@ -40,6 +40,8 @@ jobs:
         env:
           RECALL_MODEL_CACHE: ~/.cache/recall-models
         run: uv run pytest -m "not continuity" -v --junitxml=other.xml
+      - name: Build the static demo
+        run: uv run python demo/build.py
       - name: Retrieval benchmark (keyword vs hashing vs local semantic model)
         env:
           RECALL_MODEL_CACHE: ~/.cache/recall-models
