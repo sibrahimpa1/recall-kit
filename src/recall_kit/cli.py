@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -16,7 +15,7 @@ from rich.table import Table
 
 from . import admin, backup
 from .auth import new_token
-from .projects import ProjectBoard
+from .projects import ProjectBoard, _parse_day
 from .store import MemoryStore, StoreError
 
 app = typer.Typer(
@@ -56,7 +55,7 @@ def _out(data: Any, as_json: bool = True) -> None:
 
 
 def _fail(exc: Exception) -> None:
-    console.print(f"[red]error:[/red] {exc}")
+    console.print(f"[red]error:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
     raise typer.Exit(1)
 
 
@@ -185,7 +184,10 @@ def conflicts() -> None:
 @app.command()
 def approve(mem_id: str) -> None:
     """Release a quarantined memory after human review."""
-    _out(_store().approve(mem_id, actor=ACTOR))
+    try:
+        _out(_store().approve(mem_id, actor=ACTOR))
+    except StoreError as exc:
+        _fail(exc)
 
 
 @app.command("list")
@@ -256,7 +258,7 @@ def project_add(slug: str, kind: str, text: str, due: str | None = None, owner: 
     """Add a blocker | next_step | followup."""
     try:
         _out(ProjectBoard(_store()).add_item(slug, kind, text, due=due, owner=owner, actor=ACTOR))
-    except (StoreError, KeyError) as exc:
+    except StoreError as exc:
         _fail(exc)
 
 
@@ -303,7 +305,10 @@ def resume(slug: str, as_json: Annotated[bool, typer.Option("--json")] = False) 
 @app.command()
 def brief(today: str | None = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
     """Daily brief: due follow-ups, stale/blocked projects, memory hygiene."""
-    b = admin.daily_brief(_store(), today=date.fromisoformat(today) if today else None)
+    try:
+        b = admin.daily_brief(_store(), today=_parse_day(today) if today else None)
+    except StoreError as exc:
+        return _fail(exc)
     if as_json:
         _out(b)
     else:

@@ -66,6 +66,5 @@ The assistants' own subscriptions don't change. recall-kit adds a shared memory 
   contradictions, not all of them. Single-valued facts should use a `key`, which is exact.
 - Prompt-injection screening is pattern-based. It is defence in depth together with the data envelope
   and tool scopes, not a guarantee.
-- `forget` rewrites git history with `filter-branch`. That is fine for thousands of commits, slow for
-  millions.
+- `forget` rewrites the git history of the store, so commit ids change after a deletion.
 - Backups taken before a `forget` still contain the item until they rotate out.

@@ -63,10 +63,12 @@ def create_app(store: MemoryStore | None = None) -> Starlette:
                 else:
                     items = [
                         store._item(m)
-                        for m in store.find(type=kind, status="active" if status == "active" else None)
+                        for m in store.find(
+                            type=kind,
+                            status="active" if status == "active" else None,
+                            include_quarantined=status != "active",
+                        )
                     ]
-                    if status == "active":
-                        items = [i for i in items if not i.get("quarantined")]
                 if status == "quarantined":
                     items = [i for i in items if i.get("quarantined")]
             except StoreError as exc:

@@ -44,6 +44,8 @@ class Memory:
     rationale: str | None = None
     quarantined: bool = False
     quarantine_reason: str | None = None
+    # a quarantined correction waits here: what it will supersede once a person approves it
+    pending_supersedes: list[str] = field(default_factory=list)
 
     # ---- (de)serialisation -------------------------------------------------
     def frontmatter(self) -> dict[str, Any]:

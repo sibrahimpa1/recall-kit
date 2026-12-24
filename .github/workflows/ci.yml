@@ -6,9 +6,17 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -28,7 +36,7 @@ jobs:
         run: uv run mypy
       - name: Continuity suite (fresh process per session)
         run: uv run pytest -m continuity -v --junitxml=continuity.xml
-      - name: Remaining tests (backups, ICS, tokens, import, dashboard, semantic model)
+      - name: Remaining tests (backups, ICS, tokens, import, dashboard, hardening, semantic model)
         env:
           RECALL_MODEL_CACHE: ~/.cache/recall-models
         run: uv run pytest -m "not continuity" -v --junitxml=other.xml
@@ -51,11 +59,14 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t recall-kit .
-      - name: Smoke test (health, 401 without token)
+      - name: Smoke test (health, readiness, 401 without token, not root)
         run: |
           docker run -d --name rk -p 8765:8765 -e RECALL_TOKENS="ci:read:$(printf ci-secret | sha256sum | cut -d' ' -f1)" recall-kit
           for i in $(seq 1 30); do curl -sf localhost:8765/healthz && break; sleep 1; done
+          curl -sf localhost:8765/readyz
+          test "$(docker exec rk id -u)" = 10001
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8765/mcp)" = 401

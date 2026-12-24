@@ -5,8 +5,11 @@
 		X-Content-Type-Options nosniff
 		-Server
 	}
+	request_body {
+		max_size 1MB
+	}
 	# Only the MCP endpoint and the health check are exposed.
-	@app path /mcp /mcp/* /healthz
+	@app path /mcp /mcp/* /healthz /readyz
 	handle @app {
 		reverse_proxy recall:8765 {
 			flush_interval -1

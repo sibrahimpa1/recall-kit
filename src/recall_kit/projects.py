@@ -8,12 +8,14 @@ stored as `decision` memories so they are searchable, citable and correctable li
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from typing import Any
 
 import yaml
 
-from .models import utcnow
+from .models import Memory, utcnow
+from .safety import screen
 from .store import DATA_NOTICE, MemoryStore, StoreError
 
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -30,6 +32,16 @@ def _parse_day(value: str) -> date:
         return date.fromisoformat(value)
     except ValueError as exc:
         raise StoreError(f"due must be YYYY-MM-DD, got {value!r}") from exc
+
+
+def _clean(**fields: str | None) -> None:
+    """Project text is replayed into agents by `resume` and `brief`, and it has no quarantine to wait
+    in: text that reads like instructions, or holds a secret, is refused."""
+    for name, value in fields.items():
+        if value and len(value) > 2000:
+            raise StoreError(f"{name} is longer than 2000 characters")
+        if reason := screen(value):
+            raise StoreError(f"{name} was not saved: it looks like {reason}")
 
 
 class ProjectBoard:
@@ -108,7 +120,8 @@ class ProjectBoard:
     ) -> dict[str, Any]:
         if status and status not in STATUSES:
             raise StoreError(f"status must be one of {STATUSES}")
-        with self.store.lock():
+        _clean(name=name, summary=summary, note=note)
+        with self.store.mutate("project"):
             p = self.load(slug)
             created = p is None
             if p is None:
@@ -146,15 +159,19 @@ class ProjectBoard:
         owner: str | None = None,
         actor: str = "local",
     ) -> dict[str, Any]:
-        field, prefix = {
+        kinds = {
             "blocker": ("blockers", "b"),
             "next_step": ("next_steps", "n"),
             "followup": ("followups", "f"),
-        }[kind]
+        }
+        if kind not in kinds:
+            raise StoreError(f"kind must be one of {tuple(kinds)}")
+        field, prefix = kinds[kind]
         text = text.strip()
         if not text:
             raise StoreError("text is empty")
-        with self.store.lock():
+        _clean(text=text, owner=owner)
+        with self.store.mutate("project"):
             p = self.get(slug)
             item: dict[str, Any] = {"id": self._next_id(p[field], prefix), "text": text, "added": utcnow()}
             if kind == "followup":
@@ -177,7 +194,7 @@ class ProjectBoard:
         }.get(item_id[:1], (None, None))
         if field is None or flag is None:
             raise StoreError("item id must start with b (blocker), n (next step) or f (follow-up)")
-        with self.store.lock():
+        with self.store.mutate("project"):
             p = self.get(slug)
             item = next((i for i in p[field] if i["id"] == item_id), None)
             if item is None:
@@ -201,12 +218,16 @@ class ProjectBoard:
         res = self.store.remember(
             decision, type="decision", source=source, project=slug, rationale=rationale, actor=actor
         )
-        with self.store.lock():
+        with self.store.mutate("project"):
             p = self.get(slug)
             self._save(p, "decision", actor)
         return res
 
     # ---- views ------------------------------------------------------------------
+    def _current(self, kind: str, slug: str) -> Sequence[Memory]:
+        """What an agent may read: current and not waiting in quarantine."""
+        return self.store.find(type=kind, project=slug, include_quarantined=False)[:5]
+
     def summary(self, slug: str) -> dict[str, Any]:
         p = self.get(slug)
         return {
@@ -230,8 +251,8 @@ class ProjectBoard:
         followups = sorted((f for f in p["followups"] if not f.get("done")), key=lambda f: f["due"])
         for f in followups:
             f["overdue"] = date.fromisoformat(f["due"]) < today
-        decisions = [self.store._item(m) for m in self.store.find(type="decision", project=slug)[:5]]
-        context = [self.store._item(m) for m in self.store.find(type="project", project=slug)[:5]]
+        decisions = [self.store._item(m) for m in self._current("decision", slug)]
+        context = [self.store._item(m) for m in self._current("project", slug)]
         brief = {
             "notice": DATA_NOTICE,
             "project": p["name"],

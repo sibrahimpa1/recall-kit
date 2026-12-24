@@ -63,8 +63,9 @@ You can also edit the markdown files by hand (in an editor or Obsidian). Then ru
 | Recall returns nothing for a vague question | the relevance gate found no real evidence | expected; ask with the client's or project's name, or check `rk list` |
 | A bad import | wrong file or too much noise | `rk list` shows the `imported` tag and source; `rk forget <id> --yes` per item, or restore last night's backup |
 | `rk doctor` reports `orphan_*` or `missing_from_index` | index out of sync (crash mid-write, a restored old index) | `rk reindex`; recall already ignores and heals orphans |
+| `interrupted_write: true` in doctor | a process was killed mid-write | any `rk` command repairs it on start |
 | `uncommitted_changes` in doctor | manual edit not committed | `git -C $RECALL_HOME add -A && git -C $RECALL_HOME commit -m "manual edit"` |
-| Slow `forget` | it rewrites git history (`filter-branch`); this grows with commit count | expected (seconds for thousands of commits); see §7 for `git filter-repo` |
+| Slow `forget` | it rewrites the whole git history in one pass and repacks it | expected on very long histories; a killed `forget` finishes on the next start |
 
 ## 5. Back up and restore
 
@@ -128,7 +129,6 @@ restore from a backup taken before the incident onto a fresh VPS, and diff
 | New memory type | `MEMORY_TYPES` in `models.py` |
 | New MCP tool | add a `@tool` function in `server.py`, call `_guard(ctx, "<scope>")` first |
 | Stricter injection screening | `INJECTION_PATTERNS` in `safety.py`. Add the new case to `INJECTIONS` / `BENIGN` in `tests/test_failure_modes.py` |
-| Faster forget on large histories | swap `GitRepo.purge` to `git filter-repo --invert-paths` when it is installed |
 | Notion / calendar sync | read `rk brief --json` or `rk ics`. The store is plain files, so one-way exports are cheap |
 
 `RECALL_NOW` overrides the clock (it backdates the demo data and the time-travel tests). Never set it

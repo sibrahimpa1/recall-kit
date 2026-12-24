@@ -9,6 +9,7 @@ A manifest of sha256 hashes rides inside the archive and is checked after every 
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
@@ -17,6 +18,8 @@ import secrets
 import shutil
 import tarfile
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,7 +29,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 MAGIC = b"RKBACKUP1"
-EXCLUDE = {"index.sqlite", "index.sqlite-wal", "index.sqlite-shm", ".lock"}
+EXCLUDE = {"index.sqlite", "index.sqlite-wal", "index.sqlite-shm", ".lock", ".journal"}
 
 
 class BackupError(RuntimeError):
@@ -42,6 +45,13 @@ def _passphrase(passphrase: str | None) -> bytes:
 
 def _key(passphrase: bytes, salt: bytes) -> bytes:
     return Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(passphrase)
+
+
+@contextmanager
+def _locked(home: Path) -> Iterator[None]:
+    with open(home / ".lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
 
 
 def _files(home: Path) -> list[Path]:
@@ -63,9 +73,10 @@ def _manifest(home: Path) -> dict[str, str]:
 def create(home: Path, out_dir: Path, *, passphrase: str | None = None) -> dict[str, Any]:
     pw = _passphrase(passphrase)
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest = _manifest(home)
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    # hold the store's lock, or a write in progress would be archived half done
+    with _locked(home), tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        manifest = _manifest(home)
         for p in _files(home):
             tar.add(p, arcname=str(p.relative_to(home)))
         data = json.dumps({"created": datetime.now(UTC).isoformat(), "files": manifest}).encode()
@@ -76,9 +87,19 @@ def create(home: Path, out_dir: Path, *, passphrase: str | None = None) -> dict[
     blob = MAGIC + salt + nonce + AESGCM(_key(pw, salt)).encrypt(nonce, buf.getvalue(), MAGIC)
     name = f"recall-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}.rkb"
     path = out_dir / name
-    path.write_bytes(blob)
-    os.chmod(path, 0o600)
+    _write_private(path, blob)
     return {"path": str(path), "bytes": len(blob), "files": len(manifest)}
+
+
+def _write_private(path: Path, blob: bytes) -> None:
+    """Owner-only from the first byte, and never half a file under the final name."""
+    tmp = path.with_suffix(".part")
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+        fh.write(blob)
+        fh.flush()
+        os.fsync(fh.fileno())
+    tmp.replace(path)
 
 
 def _decrypt(path: Path, pw: bytes) -> bytes:
@@ -96,13 +117,34 @@ def _decrypt(path: Path, pw: bytes) -> bytes:
 def restore(
     path: Path, target: Path, *, passphrase: str | None = None, force: bool = False
 ) -> dict[str, Any]:
+    """Unpack and check next to the target, then swap. Whatever is wrong with the backup or the
+    passphrase, a store that is already there is untouched until the replacement has been verified."""
     pw = _passphrase(passphrase)
-    if target.exists() and any(target.iterdir()):
-        if not force:
-            raise BackupError(f"{target} is not empty; pass --force to replace it")
-        shutil.rmtree(target)
+    occupied = target.exists() and any(target.iterdir())
+    if occupied and not force:
+        raise BackupError(f"{target} is not empty; pass --force to replace it")
     plain = _decrypt(path, pw)
-    target.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}-restore-", dir=target.parent))
+    try:
+        result = _unpack(plain, staging)
+        if target.exists():
+            retired = staging.with_name(staging.name + "-old")
+            target.rename(retired)
+            try:
+                staging.rename(target)
+            except OSError:
+                retired.rename(target)
+                raise
+            shutil.rmtree(retired)
+        else:
+            staging.rename(target)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return {"restored_to": str(target), **result}
+
+
+def _unpack(plain: bytes, target: Path) -> dict[str, Any]:
     with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
         tar.extractall(target, filter="data")
     manifest = json.loads((target / "MANIFEST.json").read_text())
@@ -114,11 +156,12 @@ def restore(
     from .store import MemoryStore  # late import: the store rebuilds the index on open
 
     store = MemoryStore(target)
-    doctor = store.doctor()
-    stats = store.stats()
-    store.close()
+    try:
+        doctor = store.doctor()
+        stats = store.stats()
+    finally:
+        store.close()
     return {
-        "restored_to": str(target),
         "files_verified": len(manifest["files"]),
         "backup_created": manifest["created"],
         "active_memories": stats["active"],

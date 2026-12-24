@@ -8,7 +8,7 @@ authors = [{ name = "Senka Ibrahimpašić", email = "sibrahimpa1@gmail.com" }]
 requires-python = ">=3.12"
 dependencies = [
     "cryptography>=43",
-    "mcp>=1.9",
+    "mcp>=2.0,<3",
     "pyyaml>=6.0",
     "rich>=13.9",
     "typer>=0.15",

@@ -6,12 +6,13 @@ rk serve --http --port 8765  # Streamable HTTP at /mcp, bearer tokens with scope
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
+import logging
 import os
 import threading
 from collections.abc import Callable
-from datetime import date
 from typing import Any, TypeVar
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -21,8 +22,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import admin
-from .auth import AuthError, Principal, authenticate, parse_tokens, require
-from .projects import ProjectBoard
+from .auth import AuthError, ConfigError, Principal, authenticate, parse_tokens, require
+from .projects import ProjectBoard, _parse_day
 from .store import MemoryStore, StoreError
 
 INSTRUCTIONS = """\
@@ -37,6 +38,9 @@ recall-kit is the user's long-term memory and project tracker, shared across AI 
 """
 
 mcp = MCPServer(name="recall-kit", version="0.2.0", instructions=INSTRUCTIONS)
+
+log = logging.getLogger("recall_kit")
+MAX_BODY = 1_000_000  # bytes; the largest legitimate call is a few kilobytes
 
 _lock = threading.RLock()
 _store: MemoryStore | None = None
@@ -60,8 +64,11 @@ def tool[F: Callable[..., Any]](fn: F) -> F:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return fn(*args, **kwargs)
-        except (AuthError, StoreError, KeyError) as exc:
+        except (AuthError, StoreError) as exc:
             raise ToolError(str(exc)) from exc
+        except Exception as exc:  # details stay in the server log
+            log.exception("tool %s failed", fn.__name__)
+            raise ToolError(f"{fn.__name__} failed on the server; see its log") from exc
 
     mcp.tool()(wrapper)
     return fn
@@ -150,7 +157,7 @@ def memory_history(id: str, ctx: Context | None = None) -> dict[str, Any]:
     """All versions of a memory (oldest first) with their git commits."""
     _guard(ctx, "read")
     with _lock:
-        return store().history(id)
+        return store().history(id, include_quarantined=False)
 
 
 @tool
@@ -243,17 +250,35 @@ def daily_brief(today: str | None = None, ctx: Context | None = None) -> dict[st
     """Overdue and upcoming follow-ups, stale and blocked projects, memory hygiene."""
     _guard(ctx, "read")
     with _lock:
-        return admin.daily_brief(store(), today=date.fromisoformat(today) if today else None)
+        return admin.daily_brief(store(), today=_parse_day(today) if today else None)
 
 
 # ---- HTTP transport ----------------------------------------------------------------------
 @mcp.custom_route("/healthz", methods=["GET"])
 async def healthz(_request: Request) -> JSONResponse:
+    """The process is up."""
+    return JSONResponse({"ok": True})
+
+
+@mcp.custom_route("/readyz", methods=["GET"])
+async def readyz(_request: Request) -> JSONResponse:
+    """The store opens and answers. No details: this route is public."""
+
+    def probe() -> None:
+        with _lock:
+            store().index.rows("1=0")
+            store().git.head()
+
+    try:
+        await asyncio.wait_for(asyncio.to_thread(probe), timeout=10)
+    except Exception:
+        log.exception("not ready")
+        return JSONResponse({"ok": False}, status_code=503)
     return JSONResponse({"ok": True})
 
 
 class BearerGate:
-    """Reject unauthenticated requests before they reach the MCP session layer."""
+    """Reject unauthenticated and oversized requests before they reach the MCP session layer."""
 
     def __init__(self, app: Any, table: dict[str, Principal]) -> None:
         self.app, self.table = app, table
@@ -265,21 +290,60 @@ class BearerGate:
                 authenticate(headers, self.table)
             except AuthError as exc:
                 body = json.dumps({"error": "unauthorized", "detail": str(exc)}).encode()
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 401,
-                        "headers": [(b"content-type", b"application/json"), (b"www-authenticate", b"Bearer")],
-                    }
-                )
-                await send({"type": "http.response.body", "body": body})
+                await self._reply(send, 401, body, [(b"www-authenticate", b"Bearer")])
                 return
+            if scope["method"] == "POST":
+                payload = await self._read(receive)
+                if payload is None:
+                    await self._reply(send, 413, b'{"error": "request too large"}')
+                    return
+                receive = self._replay(payload, receive)
         await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _reply(
+        send: Any, status: int, body: bytes, extra: list[tuple[bytes, bytes]] | None = None
+    ) -> None:
+        headers = [(b"content-type", b"application/json"), *(extra or [])]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    @staticmethod
+    async def _read(receive: Any) -> bytes | None:
+        """The whole body, or None once it passes the limit (whatever Content-Length claimed)."""
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                return b"".join(chunks)
+            size += len(message.get("body", b""))
+            if size > MAX_BODY:
+                return None
+            chunks.append(message.get("body", b""))
+            if not message.get("more_body"):
+                return b"".join(chunks)
+
+    @staticmethod
+    def _replay(body: bytes, receive: Any) -> Any:
+        sent = False
+
+        async def replay() -> dict[str, Any]:
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        return replay
 
 
 def http_app() -> Any:
     global _tokens
-    _tokens = parse_tokens()
+    try:
+        _tokens = parse_tokens()
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
     if not _tokens:
         raise SystemExit("RECALL_TOKENS is empty: create one with `rk token new` (HTTP never runs open)")
     hosts = [
@@ -298,4 +362,4 @@ def run_stdio() -> None:
 def run_http(host: str = "127.0.0.1", port: int = 8765) -> None:
     import uvicorn
 
-    uvicorn.run(http_app(), host=host, port=port, log_level="info")
+    uvicorn.run(http_app(), host=host, port=port, log_level="info", timeout_graceful_shutdown=10)

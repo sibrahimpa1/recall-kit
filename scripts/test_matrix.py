@@ -14,6 +14,7 @@ GROUPS = {
     "test_time_travel": "Time travel + supersession",
     "test_import": "Import",
     "test_dashboard": "Dashboard",
+    "test_hardening": "Security and crash safety",
     "test_semantic": "Semantic model",
 }
 

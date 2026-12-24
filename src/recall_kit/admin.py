@@ -80,6 +80,7 @@ def render_brief(b: dict[str, Any]) -> str:
 
 
 def _escape(text: str) -> str:
+    text = "\n".join(text.splitlines())  # a lone CR would start a new calendar line
     return text.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
 
 
