@@ -106,11 +106,11 @@ def explain(
     kw_rank = {i: n + 1 for n, (i, _) in enumerate(sig.keyword)}
     sims = dict(sig.vector)
     words = [w for w in dict.fromkeys(re.findall(r"\w+", query.lower())) if w not in STOPWORDS]
-    word_hits = {w: {i for i, _ in store.index.fts(w, limit=1000)} for w in words}
+    word_hits = {w: {i for i, _ in store.index.fts(w)} for w in words}
     near = [i for i, s in sig.vector[:8] if s > 0]
     rows = []
     for mem_id in dict.fromkeys([*order, *fused, *[i for i, _ in sig.keyword[:12]], *near]):
-        m = store.load(mem_id)
+        m = store._try(mem_id)
         if m is None:
             continue
         head = store.head_of(mem_id)

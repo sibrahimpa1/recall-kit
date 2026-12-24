@@ -131,11 +131,14 @@ function bucket(feature, dim) {
   return hit;
 }
 export function embed(text, dim) {
-  const vec = new Array(dim).fill(0), list = text.toLowerCase().match(/[a-z0-9]+/g) || [];
+  const vec = new Array(dim).fill(0), list = text.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").match(/[\p{L}\p{N}]+/gu) || [];
   const put = (feature, weight) => { const [i, sign] = bucket(feature, dim); vec[i] += sign * weight; };
   for (const w of list) put(`w:${w}`, 1);
   for (let i = 1; i < list.length; i++) put(`b:${list[i - 1]}_${list[i]}`, 0.7);
-  for (const w of list) for (let i = 0; i < w.length; i++) put(`c:${`#${w}#`.slice(i, i + 3)}`, 0.35);
+  for (const w of list) {
+    const parts = [..."#", ...w, "#"];
+    for (let i = 0; i < parts.length - 2; i++) put(`c:${parts.slice(i, i + 3).join("")}`, 0.35);
+  }
   const norm = Math.sqrt(sum(vec.map((x) => x * x))) || 1;
   return vec.map((x) => x / norm);
 }
@@ -173,7 +176,7 @@ export class Index {
     return out;
   }
 
-  words(query, limit = 50) {
+  words(query) {
     const phrases = this.topic(query).map((w) => this.hits(w));
     const total = this.rows.size, average = [...this.rows.values()].reduce((n, r) => n + r.size, 0) / total;
     const out = [];
@@ -186,7 +189,7 @@ export class Index {
       }
       out.push([id, score]);
     }
-    return out.sort((a, b) => b[1] - a[1]).slice(0, limit);
+    return out.sort((a, b) => b[1] - a[1]);
   }
 
   coverage(query) {
@@ -199,9 +202,9 @@ export class Index {
     return out;
   }
 
-  similar(query, limit = 50) {
+  similar(query) {
     const q = this.embed(query);
-    return [...this.rows].map(([id, r]) => [id, cosine(q, r.vec)]).sort((a, b) => b[1] - a[1]).slice(0, limit);
+    return [...this.rows].map(([id, r]) => [id, cosine(q, r.vec)]).sort((a, b) => b[1] - a[1]);
   }
 
   signals(query) {

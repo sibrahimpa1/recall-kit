@@ -40,7 +40,7 @@ def groups(store: MemoryStore) -> list[dict[str, Any]]:
     found: dict[str, str] = {}
     mems: dict[str, Memory] = {}
     for a, b, when in store.index.conflicts():
-        ma, mb = store.load(a), store.load(b)
+        ma, mb = store._try(a), store._try(b)
         if not ma or not mb or ma.status != "active" or mb.status != "active":
             continue
         mems |= {a: ma, b: mb}
@@ -120,6 +120,8 @@ def resolve(
         content, source = store._checked(content or "", source or "", rationale=reason)
         if code := screen(content, source, reason):
             raise StoreError(f"the merged text was not saved: it looks like {code}")
+        if buried := store.forgetter.is_forgotten(content):
+            raise StoreError(store._refused(buried)["message"])
     with store.mutate(action):
         mems = [store.get(i) for i in ids]
         for m in mems:
@@ -193,13 +195,13 @@ def operations(store: MemoryStore, limit: int = 100) -> list[dict[str, Any]]:
 
 def _blocked(store: MemoryStore, e: dict[str, Any]) -> str | None:
     for mem_id, was in e.get("after", {}).items():
-        m = store.load(mem_id)
+        m = store._try(mem_id)
         if m is None:
             return "part of it was deleted"
         if {f: getattr(m, f) for f in was} != was:
             return "changed again since"
     for i in e.get("pairs", []):
-        if store.load(i) is None:
+        if store._try(i) is None:
             return "part of it was deleted"
     return None
 

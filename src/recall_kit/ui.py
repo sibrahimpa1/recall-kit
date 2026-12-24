@@ -143,7 +143,7 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
         out = []
         for m in store.all():
             if m.quarantined and m.status == "active":
-                replaces = [store._item(o) for i in m.pending_supersedes if (o := store.load(i))]
+                replaces = [store._item(o) for o in store.replaced_by(m)]
                 out.append({**store._item(m), "replaces": replaces})
         return sorted(out, key=lambda i: i["source"]["updated"], reverse=True)
 
@@ -177,7 +177,17 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
                     "wrote": wrote.get(name, 0),
                 }
             )
-        return {"clients": out, "tags": sorted({t for m in store.find() for t in m.tags})}
+        named = {p["slug"]: p["name"] for p in ProjectBoard(store).list()}
+        # a memory or a limit can name a project that has no file of its own
+        used = {m.project for m in store.find() if m.project} | {
+            p for v in saved.values() for p in v.projects or ()
+        }
+        projects = [{"slug": s, "name": named.get(s, s)} for s in sorted({*named, *used})]
+        return {
+            "projects": projects,
+            "clients": out,
+            "tags": sorted({t for m in store.find() for t in m.tags}),
+        }
 
     def explain(request: Request) -> Any:
         view = client_store(request)
@@ -245,6 +255,8 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
         return store.remember(content, source=source, type=type, project=project or None, actor=OWNER)
 
     def correct(id: str, content: str, source: str, reason: str | None = None) -> Any:
+        if store.get(id).status == "superseded":  # changed in another tab or by an agent since
+            raise StoreError("this was changed since you opened it; look at the current version first")
         return store.correct(id, content, source=source, reason=reason or None, actor=OWNER)
 
     def resolve(

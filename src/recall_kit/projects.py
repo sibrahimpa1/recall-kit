@@ -9,27 +9,31 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
-from datetime import UTC, date, datetime
+from contextlib import suppress
+from datetime import date, datetime
 from typing import Any
 
 import yaml
 
-from .models import Memory, utcnow
+from .models import Memory, plain, utcnow
 from .safety import screen
-from .store import DATA_NOTICE, MemoryStore, StoreError
+from .store import DATA_NOTICE, MemoryStore, StoreError, writable
 
-_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _FM = re.compile(r"\A---\n(.*?)\n---\n?", re.DOTALL)
 STATUSES = ("active", "blocked", "paused", "done")
 
 
-def _today() -> date:
-    return datetime.now(UTC).date()
+def local_day(iso: str) -> date:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().date()
 
 
 def _parse_day(value: str) -> date:
     try:
-        return date.fromisoformat(value)
+        day = date.fromisoformat(value)
+        if not 1900 <= day.year < 3000:
+            raise ValueError("no such deadline")
+        return day
     except ValueError as exc:
         raise StoreError(f"due must be YYYY-MM-DD, got {value!r}") from exc
 
@@ -37,6 +41,7 @@ def _parse_day(value: str) -> date:
 def _clean(**fields: str | None) -> None:
     """Project text is replayed into agents by `resume` and `brief`, and it has no quarantine to wait
     in: text that reads like instructions, or holds a secret, is refused."""
+    writable(*fields.values())
     for name, value in fields.items():
         if value and len(value) > 2000:
             raise StoreError(f"{name} is longer than 2000 characters")
@@ -50,7 +55,7 @@ class ProjectBoard:
 
     # ---- persistence ----------------------------------------------------------
     def _path(self, slug: str):
-        if not _SLUG.match(slug):
+        if not _SLUG.fullmatch(slug):
             raise StoreError("project slug must be lowercase letters, digits and dashes")
         return self.store.proj_dir / f"{slug}.md"
 
@@ -59,9 +64,16 @@ class ProjectBoard:
         if not path.exists():
             return None
         m = _FM.match(path.read_text())
-        if not m:
-            raise StoreError(f"{path} has no frontmatter")
-        return yaml.safe_load(m.group(1))
+        try:
+            p = plain(yaml.safe_load(m.group(1))) if m else None
+        except yaml.YAMLError:
+            p = None
+        if not isinstance(p, dict) or not p.get("updated") or p.get("status") not in STATUSES:
+            raise StoreError(f"projects/{slug}.md cannot be read; fix the file or take it from git")
+        p |= {"slug": slug, "name": str(p.get("name") or slug), "summary": str(p.get("summary") or "")}
+        for part in ("status_log", "blockers", "next_steps", "followups"):
+            p[part] = p.get(part) or []
+        return p
 
     def get(self, slug: str) -> dict[str, Any]:
         p = self.load(slug)
@@ -71,7 +83,16 @@ class ProjectBoard:
         return p
 
     def slugs(self) -> list[str]:
-        return sorted(p.stem for p in self.store.proj_dir.glob("*.md"))
+        """Projects that can be read; `unreadable` has the rest."""
+        found = []
+        for path in sorted(self.store.proj_dir.glob("*.md")):
+            with suppress(StoreError):
+                if self.load(path.stem):
+                    found.append(path.stem)
+        return found
+
+    def unreadable(self) -> list[str]:
+        return sorted({p.stem for p in self.store.proj_dir.glob("*.md")} - set(self.slugs()))
 
     def _save(self, p: dict[str, Any], message: str, actor: str) -> None:
         p["updated"] = utcnow()
@@ -248,9 +269,9 @@ class ProjectBoard:
         self, slug: str, *, today: date | None = None, allow: Callable[[Memory], bool] | None = None
     ) -> dict[str, Any]:
         """Compact briefing an agent can read at the start of a fresh session."""
-        today = today or _today()
+        today = today or date.today()  # the day where this computer is: "due today" is not late yet
         p = self.get(slug)
-        updated = datetime.fromisoformat(p["updated"].replace("Z", "+00:00")).date()
+        updated = local_day(p["updated"])
         followups = sorted((f for f in p["followups"] if not f.get("done")), key=lambda f: f["due"])
         for f in followups:
             f["overdue"] = date.fromisoformat(f["due"]) < today

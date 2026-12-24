@@ -573,7 +573,7 @@ def backup_scrub(file: Path) -> None:
 
 @backup_app.command("prune")
 def backup_prune(out: Annotated[Path, typer.Option()] = Path("backups"), keep: int = 14) -> None:
-    _out({"removed": backup.prune(out, keep)})
+    _out({"removed": backup.prune(out, keep, _store().home)})
 
 
 @token_app.command("new")

@@ -272,9 +272,12 @@ def test_http_limits_readiness_and_opaque_errors(home: Path) -> None:
             with pytest.raises(ToolError, match="kind must be one of"):
                 await s.call("project_add", slug="p", kind="wish", text="x")
             (home / "memories" / "mem_broken0000.md").write_text("no frontmatter")
+            assert (await s.call("memory_stats"))["active"] == 0  # one spoilt file is survivable
+            (home / "memories" / "mem_folder0000.md").mkdir()  # nothing expects this
             with pytest.raises(ToolError) as err:
                 await s.call("memory_stats")
-            assert "frontmatter" not in str(err.value) and str(home) not in str(err.value)
+            assert "directory" not in str(err.value) and "frontmatter" not in str(err.value)
+            assert "failed on the server" in str(err.value) and str(home) not in str(err.value)
 
         run_http_session(url, secret, script)
 

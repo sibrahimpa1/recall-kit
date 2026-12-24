@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 import yaml
@@ -24,6 +24,18 @@ def utcnow() -> str:
     if fake:
         return fake
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def plain(value: Any) -> Any:
+    """YAML turns an unquoted date into a date object, and editors like Obsidian remove the quotes."""
+    if isinstance(value, dict):
+        return {k: plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [plain(v) for v in value]
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo else value.replace(tzinfo=UTC)
+        return moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return value.isoformat() if isinstance(value, date) else value
 
 
 @dataclass
@@ -63,10 +75,39 @@ class Memory:
         m = _FRONTMATTER.match(text)
         if not m:
             raise ValueError("memory file has no YAML frontmatter")
-        meta = yaml.safe_load(m.group(1)) or {}
+        try:
+            meta = plain(yaml.safe_load(m.group(1)))
+        except yaml.YAMLError as exc:
+            raise ValueError("the frontmatter is not valid YAML") from exc
+        if not isinstance(meta, dict):
+            raise ValueError("the frontmatter is not a list of fields")
         meta["content"] = m.group(2).strip()
-        known = {f for f in cls.__dataclass_fields__}
-        return cls(**{k: v for k, v in meta.items() if k in known})
+        return cls(**cls._tidy({k: v for k, v in meta.items() if k in cls.__dataclass_fields__}))
+
+    @staticmethod
+    def _tidy(meta: dict[str, Any]) -> dict[str, Any]:
+        """People edit these files by hand: accept what is clear, name what is not."""
+        for name in ("id", "type", "source", "created", "updated"):
+            if meta.get(name) in (None, ""):
+                raise ValueError(f"{name} is missing")
+            meta[name] = str(meta[name])
+        for name in ("created", "updated"):
+            try:
+                datetime.fromisoformat(meta[name].replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(f"{name} is not a date") from exc
+        for name in ("tags", "supersedes", "pending_supersedes"):
+            value = meta.get(name) or []
+            meta[name] = [str(v) for v in (value if isinstance(value, list) else [value])]
+        for name in ("project", "key", "rationale", "superseded_by"):
+            meta[name] = str(meta[name]) if meta.get(name) not in (None, "") else None
+        if meta.setdefault("status", "active") not in ("active", "superseded", "retracted"):
+            raise ValueError(f"status {meta['status']!r} is unknown")
+        try:
+            meta["confidence"] = float(meta.get("confidence", 0.9))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("confidence is not a number") from exc
+        return meta
 
     def public(self) -> dict[str, Any]:
         return asdict(self)

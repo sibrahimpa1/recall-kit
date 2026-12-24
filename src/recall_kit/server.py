@@ -230,6 +230,7 @@ def project_update(
     """Create or update a project. status: active | blocked | paused | done. note = what changed."""
     with _lock:
         mem = _guard(ctx, "write")
+        mem.sendable(name, summary, note)
         return mem.board(slug).upsert(
             slug, name=name, status=status, summary=summary, note=note, actor=mem.actor
         )
@@ -247,6 +248,7 @@ def project_add(
     """Add an item to a project. kind: blocker | next_step | followup (follow-ups need due=YYYY-MM-DD)."""
     with _lock:
         mem = _guard(ctx, "write")
+        mem.sendable(text, owner)
         return mem.board(slug).add_item(slug, kind, text, due=due, owner=owner, actor=mem.actor)
 
 
@@ -265,6 +267,7 @@ def project_decide(
     """Record a project decision together with WHY it was made."""
     with _lock:
         mem = _guard(ctx, "write")
+        mem.sendable(decision, rationale, source)
         return mem.board(slug).record_decision(
             slug, decision, rationale=rationale, source=source, actor=mem.actor
         )
@@ -323,7 +326,7 @@ class BearerGate:
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "http" and scope["path"].startswith("/mcp"):
-            headers = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
             try:
                 authenticate(headers, self.table)
             except AuthError as exc:

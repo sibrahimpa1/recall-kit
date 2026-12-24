@@ -288,6 +288,81 @@ def test_changes_leave_both_sides_in_the_same_state(built, tmp_path: Path, monke
     compare(built, tmp_path, steps, monkeypatch)
 
 
+def test_edge_cases_match_the_server(built, tmp_path: Path, monkeypatch) -> None:
+    ids = {p.read_text().rpartition("---\n")[2].strip(): p.stem for p in (built[1] / "memories").glob("*.md")}
+    twenty = next(i for t, i in ids.items() if "20 hours" in t)
+    held = next(i for t, i in ids.items() if "45 hours" in t)
+
+    def save(content: str, **kw: Any) -> dict[str, Any]:
+        return {"path": "remember", "body": {"content": content, "source": "chat", **kw}}
+
+    def change(mem: str, content: str) -> dict[str, Any]:
+        return {"path": "correct", "body": {"id": mem, "content": content, "source": "chat"}}
+
+    texts = [
+        "Ines codes in C++.",
+        "Ines codes in C#.",
+        "It costs $400.",
+        "It costs €400",
+        "It is -5 %",
+        "It is 5",
+    ]
+    texts += [
+        "लड़का आया",
+        "लड़की आया",
+        "Ok 👍",
+        "Ok 👎",
+        "ok 👍️!",
+        "bad  spacing",
+        "Bad spacing",
+        "x\u200by",
+        "xy",
+    ]
+    texts += [
+        "Рок за пројекат је 5. мај",
+        "Рок за пројекат је 9. мај",
+        "会议在星期一",
+        "Račun se šalje petkom",
+    ]
+    texts += ["Call +38761123456, (555) 014-2233 or 061 123456 about 4 200 € or 900 KM, 10 km, www.x.example"]
+    texts += ["Lives at Elm\nStreet 5", "jane\u200b@x.example"]
+    limits = {"mask": ["email", "phone", "amount", "link"], "terms": ["Elm Street", "a+b"], "projects": []}
+    steps = [save(t, project=" ") for t in texts]
+    steps += [_q("memories", q=q) for q in ("рок пројекат", "racun petkom", "C++", "Zürich 会议")]
+    steps += [
+        change(twenty, "The retainer with Tallow & Tide Candles covers 25 hours per month."),
+        change(twenty, "The retainer with Tallow & Tide Candles covers 26 hours per month."),
+        {"path": "review"},
+        {"path": "access/save", "body": {"client": "codex", "entry": limits}},
+        {
+            "path": "access/preview",
+            "body": {"client": "codex", "entry": {"mask": limits["mask"], "terms": limits["terms"]}},
+        },
+        {"path": "access"},
+        _q("memories", client="codex"),
+        {"path": f"memory/{held}"},
+        {"path": "overview"},
+    ]
+    compare(built, tmp_path, steps, monkeypatch)
+
+
+def test_throwing_out_a_held_correction_matches_the_server(built, tmp_path: Path, monkeypatch) -> None:
+    held = next(p.stem for p in (built[1] / "memories").glob("*.md") if "45 hours" in p.read_text())
+    page = _node(
+        {
+            "job": "steps",
+            "dist": str(built[0]),
+            "steps": [
+                {"now": NOW, "path": f"memory/{held}/plan"},
+                {"now": NOW, "path": "forget", "body": {"id": held}},
+                {"now": NOW, "path": "memories?q=retainer"},
+            ],
+        }
+    )
+    assert [v["id"] for v in page[0]["ok"]["versions"]] == page[1]["ok"]["ids"] == [held]
+    assert any("30 hours" in m["content"] for m in page[2]["ok"]["items"])
+
+
 def test_after_forgetting_both_sides_agree_on_what_is_left(built, tmp_path: Path, monkeypatch) -> None:
     dist, sample = built
     home = tmp_path / "store"

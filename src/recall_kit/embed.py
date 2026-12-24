@@ -16,10 +16,12 @@ import math
 import os
 import re
 import struct
+import unicodedata
 from collections.abc import Iterable
 from typing import Any, Protocol
 
-_WORD = re.compile(r"[a-z0-9]+")
+_WORD = re.compile(r"[^\W_]+")
+_ACCENTS = re.compile("[\u0300-\u036f]")
 
 
 class Embedder(Protocol):
@@ -37,7 +39,7 @@ class Embedder(Protocol):
 class HashingEmbedder:
     def __init__(self, dim: int = 384) -> None:
         self.dim = dim
-        self.name = f"hashing-v1-{dim}"
+        self.name = f"hashing-v2-{dim}"
         self.min_similarity = 0.3
         self.conflict_similarity = 0.45
         self.vector_weight = 1.0
@@ -52,7 +54,7 @@ class HashingEmbedder:
 
     def embed(self, text: str) -> list[float]:
         vec = [0.0] * self.dim
-        words = _WORD.findall(text.lower())
+        words = _WORD.findall(_ACCENTS.sub("", unicodedata.normalize("NFKD", text.lower())))
         feats: list[tuple[str, float]] = [(f"w:{w}", 1.0) for w in words]
         feats += [(f"b:{a}_{b}", 0.7) for a, b in itertools.pairwise(words)]
         for w in words:

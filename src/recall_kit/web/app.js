@@ -458,7 +458,7 @@ const VIEWS = {
     },
     leaf(at, id, asked) {
       const c = this.data.clients.find((x) => x.client === id);
-      return c ? agentLeaf(c, this.data.tags, asked) : showLeaf(asked, h("p", { class: "big" }, "No such agent."));
+      return c ? agentLeaf(c, this.data, asked) : showLeaf(asked, h("p", { class: "big" }, "No such agent."));
     },
   },
 
@@ -573,7 +573,7 @@ function correctForm(v, cancel) {
 }
 async function saved(r, done, back) {
   const said = {
-    duplicate: "Already saved", rejected_stale: "That is an older version of something newer", quarantined: "Held back for review",
+    duplicate: "Already saved", unchanged: "Nothing to change", rejected_stale: "That is an older version of something newer", quarantined: "Held back for review",
     rejected_forgotten: r.message && sentence(r.message),
   }[r.status];
   await refresh();
@@ -652,14 +652,14 @@ function heldLeaf(m, asked) {
   if (!locked()) actions();
 }
 
-function agentLeaf(c, tags, asked) {
+function agentLeaf(c, { tags, projects: known }, asked) {
   const group = (legend, boxes) => h("fieldset", { class: "field" }, h("legend", {}, legend), h("div", { class: "row" }, boxes));
   const box = (name, value, on, label = value) => tick(label, on, { name, value });
   const words = h("input", { type: "text", value: c.terms.join(", "), placeholder: "Separate with commas" });
   const picked = (name) => [...leaf.querySelectorAll(`input[name=${name}]:checked`)].map((i) => i.value);
   const orNull = (list, all) => (list.length === all ? null : list);
   const entry = () => ({
-    projects: orNull(picked("project"), info.projects.length), unfiled: picked("unfiled").length > 0, types: orNull(picked("type"), info.types.length),
+    projects: picked("later").length ? null : picked("project"), unfiled: picked("unfiled").length > 0, types: orNull(picked("type"), info.types.length),
     hide_tags: picked("tag"), mask: picked("mask"), terms: words.value.split(",").map((w) => w.trim()).filter(Boolean),
   });
   const { client, limited, sees, of, wrote, ...before } = c;
@@ -681,7 +681,7 @@ function agentLeaf(c, tags, asked) {
   const all = (list) => new Set(list);
   const projects = c.projects ? all(c.projects) : null, types = c.types ? all(c.types) : null;
   const f = form("Save", [
-    group("Projects", [...info.projects.map((p) => box("project", p.slug, !projects || projects.has(p.slug), p.name)), box("unfiled", "1", c.unfiled, "No project")]),
+    group("Projects", [...known.map((p) => box("project", p.slug, !projects || projects.has(p.slug), p.name)), box("later", "1", !projects, "New projects"), box("unfiled", "1", c.unfiled, "No project")]),
     group("Types", info.types.map((t) => box("type", t, !types || types.has(t), sentence(t)))),
     tags.length > 0 && group("Hide tags", tags.map((t) => box("tag", t, c.hide_tags.includes(t)))),
     group("Mask", [["email", "E-mail"], ["phone", "Phone"], ["amount", "Amounts"], ["link", "Links"]].map(([v, l]) => box("mask", v, c.mask.includes(v), l))),
@@ -689,6 +689,12 @@ function agentLeaf(c, tags, asked) {
   ], () => save(entry(), "Saved"));
   if (limited) f.querySelector(".actions").append(button("Remove limits", () => save(null, "Limits removed").catch((e) => notice(e.message))));
   let timer;
+  // "New projects" stands for all of them, so it goes with any one that is left out, and brings them back
+  f.addEventListener("input", (e) => {
+    const later = f.querySelector("input[name=later]"), each = [...f.querySelectorAll("input[name=project]")];
+    if (e.target === later && later.checked) each.forEach((i) => { i.checked = true; });
+    if (e.target.name === "project" && !e.target.checked) later.checked = false;
+  });
   f.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(preview, 200); });
   if (locked()) f.querySelectorAll("input, button").forEach((i) => { i.disabled = true; });
   showLeaf(asked, h("div", { class: "who title" }, avatar(client), h("h2", { class: "big" }, client)), f, !locked() && h("section", {}, title, shown));
@@ -803,7 +809,7 @@ const RECORDS = {
   },
   async health() {
     const d = await api("health");
-    const names = d.labels || { missing_from_index: "Files missing from the index", orphan_index_rows: "Index rows without a file", orphan_fts_rows: "Search rows without a file", orphan_vectors: "Vectors without a file", content_mismatch: "Index text that differs from the file", wrong_file_name: "Files with the wrong name", dangling_links: "Links to nothing", uncommitted_changes: "Changes not in git" };
+    const names = d.labels || { missing_from_index: "Files missing from the index", unreadable_files: "Files that cannot be read", orphan_index_rows: "Index rows without a file", orphan_fts_rows: "Search rows without a file", orphan_vectors: "Vectors without a file", content_mismatch: "Index text that differs from the file", wrong_file_name: "Files with the wrong name", dangling_links: "Links to nothing", uncommitted_changes: "Changes not in git" };
     const row = (label, ok, text) => h("li", { class: "item tight" }, tile(ok ? "check" : "triangle-alert", ok ? "good" : "bad"), h("p", { class: "say open" }, label), badge(text, ok ? "good" : "bad"));
     return { first: null, body: card("Health", "heart-pulse", badge(d.ok ? "All good" : "Run rk reindex, then rk doctor", d.ok ? "good" : "bad"), h("ul", { class: "rows" },
       Object.entries(names).map(([k, label]) => row(label, !d[k].length, d[k].length ? `${d[k].length} found` : "None")),

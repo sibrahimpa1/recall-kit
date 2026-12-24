@@ -15,6 +15,7 @@ export function compile({ source, flags = "" }, more = "g") {
       else if (next === "w") out += set ? WORD : `[${WORD}]`;
       else if (next === "d") out += "\\p{Nd}";
       else if (next === "s") out += set ? SPACE : `[${SPACE}]`;
+      else if (next === "S") out += `[^${SPACE}]`;
       else out += c + next;
     } else if (c === "." && !set) out += "[^\\n]";
     else {
@@ -28,13 +29,26 @@ export function compile({ source, flags = "" }, more = "g") {
 
 const WORDS = compile({ source: "\\w+" });
 const SPACES = compile({ source: "\\s+" });
-const PUNCTUATION = compile({ source: "[^\\w\\s]" });
 const ENDS = new RegExp(`^[${SPACE}]+|[${SPACE}]+$`, "gu");
 
 export const words = (text) => text.match(WORDS) || [];
 export const strip = (text) => text.replace(ENDS, "");
-export const normalize = (text) => strip(text.toLowerCase().replace(PUNCTUATION, " ").replace(SPACES, " "));
-export const fold = (text) => text.normalize("NFKC").replace(/\p{Cf}/gu, "");
+export const visible = (text) => text.replace(/\p{Cf}/gu, "");
+export const fold = (text) => visible(text.normalize("NFKC"));
+// Without case, layout and punctuation, but with the signs that carry meaning: $400 is not €400
+const SIGN = compile({ source: "(?<=\\w)[+#]+(?!\\w)|%|(?<!\\S)-(?=\\d)" });
+export function normalize(text) {
+  const plain = fold(text).toLowerCase(), signs = new Set();
+  for (const m of plain.matchAll(SIGN)) for (let i = 0; i < m[0].length; i++) signs.add(m.index + i);
+  let out = "", i = 0;
+  for (const c of plain) {
+    if (/[\p{L}\p{N}_]/u.test(c)) out += c;
+    else if (/\p{M}/u.test(c)) out += /[\ufe00-\ufe0f]/.test(c) ? "" : c;
+    else out += signs.has(i) || (/[\p{Sc}\p{Sm}\p{So}]/u.test(c) && !"+|~©®".includes(c)) ? ` ${c} ` : " ";
+    i += c.length;
+  }
+  return strip(out.replace(SPACES, " "));
+}
 export const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const sorted = (set) => [...set].sort();
 

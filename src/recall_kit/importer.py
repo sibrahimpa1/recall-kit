@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .safety import screen
-from .store import MemoryStore, StoreError
+from .safety import content_hash, screen
+from .store import MAX_FIELD, MemoryStore, StoreError
 
 _BULLET = re.compile(r"^\s*(?:[-*•–]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)$")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*$")
@@ -58,20 +58,24 @@ def parse_text(text: str, source: str) -> list[Item]:
     items: list[Item] = []
     heading = ""
     paragraph: list[str] = []
-    in_frontmatter = text.startswith("---\n")
+    text = text.removeprefix("\ufeff")  # Windows editors start a file with it
+    lines = text.splitlines()
+    in_frontmatter = lines[:1] == ["---"] and "---" in (ln.strip() for ln in lines[1:])
+    bullet = False
     in_code = False
 
     def emit(raw: str) -> None:
         content = _clean(raw)
         if MIN_CHARS <= len(content) <= MAX_CHARS:
-            items.append(Item(content, f"{source} › {heading}" if heading else source, guess_type(content)))
+            where = f"{source} › {heading}" if heading else source
+            items.append(Item(content, where[:MAX_FIELD], guess_type(content)))
 
     def flush() -> None:
         if paragraph:
             emit(" ".join(paragraph))
             paragraph.clear()
 
-    for i, line in enumerate(text.splitlines()):
+    for i, line in enumerate(lines):
         if in_frontmatter:
             in_frontmatter = not (i > 0 and line.strip() == "---")
             continue
@@ -86,30 +90,41 @@ def parse_text(text: str, source: str) -> list[Item]:
             heading = _clean(m.group(1))
         elif m := _BULLET.match(line):
             flush()
-            emit(m.group(1))
+            paragraph.append(m.group(1))  # the item may go on in the indented lines below it
+            bullet = True
+            continue
         elif not line.strip():
             flush()
         elif re.match(r"^\s*[|>]", line) or set(line.strip()) <= set("-=*_ "):
             flush()  # tables, quotes and rules are not memories
         else:
+            if bullet and not line[0].isspace():
+                flush()
             paragraph.append(line.strip())
+            bullet = bullet and line[0].isspace()
+            continue
+        bullet = False
     flush()
     return items
+
+
+def _hidden(rel: Path) -> bool:
+    """`.obsidian`, `.trash` and the like inside the folder; the folder itself may be a hidden one."""
+    return any(p.startswith(".") for p in rel.parts)
 
 
 def collect(path: Path, origin: str) -> list[Item]:
     if not origin.strip():
         raise StoreError("origin is required: say where this import comes from")
     if path.is_file():
-        return parse_text(path.read_text(errors="replace"), f"{origin}: {path.name}")
+        return parse_text(path.read_text(encoding="utf-8", errors="replace"), f"{origin}: {path.name}")
     if not path.is_dir():
         raise StoreError(f"{path} is not a file or a folder")
     items: list[Item] = []
     for f in sorted(path.rglob("*")):
-        if f.is_file() and f.suffix.lower() in TEXT_SUFFIXES and not any(p.startswith(".") for p in f.parts):
-            rel = f.relative_to(path)
+        if f.is_file() and f.suffix.lower() in TEXT_SUFFIXES and not _hidden(rel := f.relative_to(path)):
             name = "/".join([*(_NOTION_ID.sub("", p) for p in rel.parts[:-1]), _NOTION_ID.sub("", rel.stem)])
-            items += parse_text(f.read_text(errors="replace"), f"{origin}: {name}")
+            items += parse_text(f.read_text(encoding="utf-8", errors="replace"), f"{origin}: {name}")
     return items
 
 
@@ -123,9 +138,17 @@ def import_items(
 ) -> dict[str, Any]:
     counts: dict[str, int] = {}
     rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for item in items:
         if dry_run:
-            status = "would_quarantine" if screen(item.content) else "would_import"
+            mark = content_hash(item.content)
+            if mark in seen or any(r["status"] == "active" for r in store.index.by_hash(mark)):
+                status = "duplicate"
+            elif store.forgetter.is_forgotten(item.content):
+                status = "rejected_forgotten"
+            else:
+                status = "would_quarantine" if screen(item.content, item.source) else "would_import"
+            seen.add(mark)
             row: dict[str, Any] = {"status": status}
         else:
             res = store.remember(
@@ -137,7 +160,7 @@ def import_items(
                 confidence=0.7,
                 actor=actor,
             )
-            row = {"status": res["status"], "id": res["id"]}
+            row = {"status": res["status"], **({"id": res["id"]} if "id" in res else {})}
             if res.get("conflicts"):
                 row["conflicts_with"] = [c["id"] for c in res["conflicts"]]
         counts[row["status"]] = counts.get(row["status"], 0) + 1

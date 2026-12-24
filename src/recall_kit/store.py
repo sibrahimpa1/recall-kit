@@ -19,7 +19,7 @@ import re
 import secrets
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,7 @@ from .embed import Embedder, cosine, default_embedder
 from .forgetting import Forgetter, overlap
 from .gitrepo import GitBusy, GitRepo
 from .index import Index
-from .models import MEMORY_TYPES, Memory, utcnow
+from .models import MEMORY_TYPES, Memory, plain, utcnow
 from .safety import content_hash, disagrees, screen
 
 DATA_NOTICE = (
@@ -46,6 +46,15 @@ _ID = re.compile(r"mem_[A-Za-z0-9]{4,40}")
 
 class StoreError(ValueError):
     pass
+
+
+def writable(*texts: str | None) -> None:
+    """Half of a surrogate pair is valid JSON, but no file can hold it."""
+    try:
+        for text in texts:
+            (text or "").encode()
+    except UnicodeEncodeError as exc:
+        raise StoreError("the text contains a broken character; type it again") from exc
 
 
 def parse_moment(value: str) -> str:
@@ -88,9 +97,9 @@ class MemoryStore:
         with self.lock():
             self.git.ensure()
         self.index = Index(self.home / "index.sqlite", embedder or default_embedder())
-        stale_vectors = self.index.vector_models() - {self.index.embedder.name}
-        if (not self.index.all_ids("memories") and any(self.mem_dir.glob("*.md"))) or stale_vectors:
-            self.reindex()  # fresh clone, restored backup, or the embedding model changed
+        stale = self.index.outdated or self.index.vector_models() - {self.index.embedder.name}
+        if stale or (not self.index.all_ids("memories") and any(self.mem_dir.glob("*.md"))):
+            self.reindex()  # fresh clone, restored backup, a newer version, or another embedding model
         if self._journal.exists():
             with self.lock():  # the lock is free, so whoever wrote the journal is gone
                 self.recover()
@@ -166,7 +175,7 @@ class MemoryStore:
             leftover.unlink(missing_ok=True)
         if pending["op"] == "forget":  # deletion was asked for and confirmed: finish it
             ids = [i for i in pending["ids"] if _ID.fullmatch(i)]
-            victims = [m for i in ids if (m := self.load(i))]
+            victims = [m for i in ids if (m := self._try(i))]
             self.forgetter.bury(victims)
             self._erase(ids)
             self.forgetter.write_receipt(victims, ids, "recovery", 0, [])
@@ -174,7 +183,9 @@ class MemoryStore:
         fixed: list[str] = []
         for m in mems.values():
             changed = False
-            if m.superseded_by and m.superseded_by not in mems:  # successor never reached the disk
+            if (
+                m.superseded_by and not self._path(m.superseded_by).exists()
+            ):  # successor never reached the disk
                 m.superseded_by, m.status, changed = None, "active", True
             for old_id in m.supersedes:  # successor is there, the old version was not marked yet
                 old = mems.get(old_id)
@@ -259,7 +270,16 @@ class MemoryStore:
         path = self._path(mem_id)
         if not path.exists():
             return None
-        return Memory.from_markdown(path.read_text())
+        try:
+            return Memory.from_markdown(path.read_text())
+        except ValueError as exc:
+            raise StoreError(f"{self.rel(mem_id)} cannot be read: {exc}") from exc
+
+    def _try(self, mem_id: str) -> Memory | None:
+        try:
+            return self.load(mem_id)
+        except StoreError:
+            return None
 
     def get(self, mem_id: str) -> Memory:
         m = self.load(mem_id)
@@ -268,14 +288,29 @@ class MemoryStore:
         return m
 
     def all(self) -> list[Memory]:
-        return [Memory.from_markdown(p.read_text()) for p in sorted(self.mem_dir.glob("*.md"))]
+        """Every memory that can be read. One file spoilt by hand must not take the rest down;
+        `doctor` names it."""
+        out = []
+        for p in sorted(self.mem_dir.glob("*.md")):
+            with suppress(ValueError):
+                out.append(Memory.from_markdown(p.read_text()))
+        return out
+
+    def unreadable(self) -> list[Path]:
+        bad = []
+        for p in sorted(self.mem_dir.glob("*.md")):
+            try:
+                Memory.from_markdown(p.read_text())
+            except ValueError:
+                bad.append(p)
+        return bad
 
     def head_of(self, mem_id: str) -> Memory:
         """Follow superseded_by links to the current version."""
         m = self.get(mem_id)
         seen = {m.id}
         while m.superseded_by:
-            nxt = self.load(m.superseded_by)
+            nxt = self._try(m.superseded_by)
             if nxt is None or nxt.id in seen:
                 break
             seen.add(nxt.id)
@@ -308,6 +343,7 @@ class MemoryStore:
         for name, value in [*fields.items(), *(("tag", t) for t in tags or [])]:
             if value and len(value) > MAX_FIELD:
                 raise StoreError(f"{name} is longer than {MAX_FIELD} characters")
+        writable(content, *fields.values(), *(tags or []))
         return content, source
 
     # ---- lifecycle ----------------------------------------------------------
@@ -325,6 +361,9 @@ class MemoryStore:
         actor: str = "local",
         force: bool = False,
     ) -> dict[str, Any]:
+        # an empty field is no field: "" would be a project of its own that no limit covers
+        project, key = ((v or "").strip() or None for v in (project, key))
+        tags = [t.strip() for t in tags or [] if t.strip()]
         content, source = self._checked(
             content, source, tags=tags, project=project, key=key, rationale=rationale
         )
@@ -336,12 +375,9 @@ class MemoryStore:
             chash = content_hash(content)
             buried = None if force else self.forgetter.is_forgotten(content)
             if buried:
-                return {
-                    "status": "rejected_forgotten",
-                    "message": f"this was deleted on request on {buried['ts'][:10]} and was not saved again",
-                }
+                return self._refused(buried)
             for row in self.index.by_hash(chash):
-                existing = self.load(row["id"])
+                existing = self._try(row["id"])
                 if existing is None or existing.status == "retracted":
                     continue
                 if existing.status == "active":
@@ -399,9 +435,16 @@ class MemoryStore:
             result["message"] = f"quarantined ({reason}); excluded from recall until approved"
         return result
 
+    @staticmethod
+    def _refused(buried: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "status": "rejected_forgotten",
+            "message": f"this was deleted on request on {buried['ts'][:10]} and was not saved again",
+        }
+
     def _holders(self, key: str) -> list[Memory]:
         """Current, approved memories in a single-valued slot."""
-        found = [self.load(row["id"]) for row in self.index.rows("key=? AND status='active'", (key,))]
+        found = [self._try(row["id"]) for row in self.index.rows("key=? AND status='active'", (key,))]
         return [m for m in found if m and m.status == "active" and not m.quarantined]
 
     def _replace(self, olds: list[Memory], new: Memory, now: str) -> None:
@@ -457,6 +500,10 @@ class MemoryStore:
             old = self.head_of(mem_id)
             if old.quarantined:
                 raise StoreError("cannot correct a quarantined memory; approve or forget it")
+            if content == old.content:  # sent twice
+                return {"status": "unchanged", "id": old.id, "message": "this is the current text already"}
+            if buried := self.forgetter.is_forgotten(content):
+                return self._refused(buried)
             now = utcnow()
             new = Memory(
                 id=self.new_id(),
@@ -494,13 +541,21 @@ class MemoryStore:
             self.git.commit(f"correct {old.id} -> {new.id}")
             self.index.upsert(old)
             self.index.upsert(new)
-        return {
+            # the old version's contradictions went with it; the new text may still have them
+            conflicts = self._detect_conflicts(new, exclude={old.id})
+            for other in conflicts:
+                self.index.add_conflict(new.id, other, now)
+        result: dict[str, Any] = {
             "status": "corrected",
             "id": new.id,
             "supersedes": old.id,
             "operation": op,
             "redirected_from": mem_id if mem_id != old.id else None,
         }
+        if conflicts:
+            result["conflicts"] = [{"id": c, "content": self.get(c).content} for c in conflicts]
+            result["message"] = "the new text disagrees with another memory"
+        return result
 
     def chain(self, mem_id: str) -> list[Memory]:
         """Every version linked to this memory (ancestors and descendants), including versions whose
@@ -527,12 +582,16 @@ class MemoryStore:
                 todo.append(m.superseded_by)
         return sorted(seen.values(), key=lambda m: m.created)
 
+    def family(self, mem_id: str) -> list[Memory]:
+        """What goes when this one is forgotten: every version of it. A correction that is still held
+        back never became a version, so throwing it out leaves the memory it wanted to replace."""
+        m = self.get(mem_id)
+        return [m] if m.quarantined and m.pending_supersedes else self.chain(mem_id)
+
     def forget(self, mem_id: str, *, cascade: bool = True, actor: str = "local") -> dict[str, Any]:
         """Hard delete: file, git history, FTS, vectors, conflicts. The audit entry keeps ids only."""
         with self.lock(), self._git_quiet():
-            victims = self.chain(mem_id) if cascade else [self.get(mem_id)]
-            if not victims:
-                raise StoreError(f"memory {mem_id} not found")
+            victims = self.family(mem_id) if cascade else [self.get(mem_id)]
             ids = [m.id for m in victims]
             mentions = self.forgetter.mentions(victims)
             commits = {c["commit"] for i in ids for c in self.git.file_log(self.rel(i))}
@@ -558,7 +617,7 @@ class MemoryStore:
             ids = [r["id"] for r in self.forgetter.buried() if _ID.fullmatch(r["id"])]
             ids = [i for i in ids if self._path(i).exists()]
             if ids:
-                victims = [self.get(i) for i in ids]
+                victims = [m for i in ids if (m := self._try(i))]
                 with self.mutate("forget", ids):
                     self._erase(ids)
                     receipt = self.forgetter.write_receipt(victims, ids, "restore", 0, [])
@@ -577,7 +636,12 @@ class MemoryStore:
         return review.undo(self, op_id, actor=actor, own_only=own_only)
 
     def checks(self) -> list[dict[str, Any]]:
-        rows = [yaml.safe_load(p.read_text()) for p in self.check_dir.glob("chk_*.yaml")]
+        rows = []
+        for p in self.check_dir.glob("chk_*.yaml"):
+            with suppress(yaml.YAMLError):
+                row = plain(yaml.safe_load(p.read_text()))
+                if isinstance(row, dict) and {"id", "query", "expect", "created"} <= row.keys():
+                    rows.append(row)
         return sorted(rows, key=lambda c: (c["created"], c["query"]))
 
     @property
@@ -592,7 +656,7 @@ class MemoryStore:
     def _erase(self, ids: list[str]) -> None:
         """Remove memories from every layer. Safe to repeat: `recover` runs it again after a crash."""
         with self.lock(), self._git_quiet():
-            texts = [m.content for i in ids if (m := self.load(i))]
+            texts = [m.content for i in ids if (m := self._try(i))]
             # detach any surviving neighbours that point at the victims
             for m in self.all():
                 if m.id in ids:
@@ -620,6 +684,12 @@ class MemoryStore:
             self.git.purge(gone)
             self.index.scrub()
 
+    def replaced_by(self, held: Memory) -> list[Memory]:
+        """What approving a held memory would take over from, as things stand now."""
+        heads = [self.head_of(i) for i in held.pending_supersedes if self._try(i)]
+        found = {h.id: h for h in [*heads, *(self._holders(held.key) if held.key else [])]}
+        return [h for h in found.values() if h.id != held.id]
+
     def approve(self, mem_id: str, *, actor: str = "local") -> dict[str, Any]:
         """Release a quarantined memory. If it was a correction, or fills a single-valued slot, it
         takes over from the current version now."""
@@ -629,10 +699,8 @@ class MemoryStore:
                 raise StoreError(f"{mem_id} is not quarantined")
             now = utcnow()
             before = {m.id: review.state(m)}
+            replaced = {h.id: h for h in self.replaced_by(m)}
             m.quarantined, m.quarantine_reason, m.updated = False, None, now
-            heads = [self.head_of(i) for i in m.pending_supersedes if self.load(i)]
-            replaced = {h.id: h for h in [*heads, *(self._holders(m.key) if m.key else [])]}
-            replaced.pop(m.id, None)
             before |= {h.id: review.state(h) for h in replaced.values()}
             m.pending_supersedes = []
             self._replace(list(replaced.values()), m, now)
@@ -716,13 +784,13 @@ class MemoryStore:
         best: dict[str, tuple[float, str, Memory]] = {}
         via: dict[str, str] = {}
         for mem_id, score in self._fuse(self.index, query, mode).items():
-            try:
-                m = self.load(mem_id)
-            except (ValueError, StoreError):
-                m = None
-            if m is None:  # index points at a file that no longer exists -> self-heal
-                self.index.delete([mem_id])
-                healed.append(mem_id)
+            m = self._try(mem_id)
+            if m is None:
+                if not (
+                    self.mem_dir / f"{mem_id}.md"
+                ).exists():  # the index points at a file that is gone: heal it
+                    self.index.delete([mem_id])
+                    healed.append(mem_id)
                 continue
             if m.status != "active" and not include_superseded:
                 # The question matched an old version. The answer is its current successor,
@@ -761,7 +829,10 @@ class MemoryStore:
         if commit is None:
             return None, moment, []
         paths = [p for p in self.git.ls_files(commit, "memories/") if p.endswith(".md")]
-        mems = [Memory.from_markdown(text) for text in self.git.read_many(commit, paths)]
+        mems = []
+        for text in self.git.read_many(commit, paths):
+            with suppress(ValueError):
+                mems.append(Memory.from_markdown(text))
         return commit, moment, mems
 
     def _recall_as_of(
@@ -806,7 +877,7 @@ class MemoryStore:
                 continue
             if (type and m.type != type) or (project and m.project != project):
                 continue
-            current = self.load(m.id)
+            current = self._try(m.id)
             if allow and not (allow(m) and (current is None or allow(self.head_of(m.id)))):
                 continue  # what is private today is private in the past as well
             item = self._item(m, score, live=False)
@@ -872,7 +943,7 @@ class MemoryStore:
     def conflicts(self) -> list[dict[str, Any]]:
         out = []
         for a, b, when in self.index.conflicts():
-            ma, mb = self.load(a), self.load(b)
+            ma, mb = self._try(a), self._try(b)
             if not ma or not mb or ma.status != "active" or mb.status != "active":
                 continue
             newer, older = (ma, mb) if ma.updated >= mb.updated else (mb, ma)
@@ -903,12 +974,16 @@ class MemoryStore:
         return {"memories": len(mems), "conflict_pairs": len(self.index.conflicts())}
 
     def doctor(self) -> dict[str, Any]:
+        from .projects import ProjectBoard
+
         files = {p.stem for p in self.mem_dir.glob("*.md")}
         problems: dict[str, list[str]] = {
             "missing_from_index": sorted(files - self.index.all_ids("memories")),
             "orphan_index_rows": sorted(self.index.all_ids("memories") - files),
             "orphan_fts_rows": sorted(self.index.all_ids("memories_fts") - files),
             "orphan_vectors": sorted(self.index.all_ids("vectors") - files),
+            "unreadable_files": [f"memories/{p.name}" for p in self.unreadable()]
+            + [f"projects/{slug}.md" for slug in ProjectBoard(self).unreadable()],
             "content_mismatch": [],
             "wrong_file_name": [],
             "dangling_links": [],
@@ -942,7 +1017,7 @@ class MemoryStore:
             "home": str(self.home),
             "active": sum(1 for m in mems if m.status == "active"),
             "superseded": sum(1 for m in mems if m.status == "superseded"),
-            "quarantined": sum(1 for m in mems if m.quarantined),
+            "quarantined": sum(1 for m in mems if m.quarantined and m.status == "active"),
             "by_type": by_type,
             "embedder": self.index.embedder.name,
             "as_of": datetime.now(UTC).isoformat(timespec="seconds"),

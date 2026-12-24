@@ -30,7 +30,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from .forgetting import register
+from .forgetting import register, unregister
 from .gitrepo import GitRepo
 from .models import utcnow
 from .review import read_jsonl
@@ -335,9 +335,13 @@ def verify(path: Path, *, passphrase: str | None = None) -> dict[str, Any]:
         return restore(path, Path(tmp) / "store", passphrase=passphrase)
 
 
-def prune(out_dir: Path, keep: int) -> list[str]:
+def prune(out_dir: Path, keep: int, home: Path | None = None) -> list[str]:
     files = sorted(out_dir.glob("recall-*.rkb"))
     removed = files[:-keep] if keep > 0 else []
+    paths = {str(p.resolve()) for p in removed}
     for p in removed:
         p.unlink()
+    if home and paths:  # a receipt must not go on naming a backup that is gone
+        with _locked(home):
+            unregister(home, paths)
     return [str(p) for p in removed]

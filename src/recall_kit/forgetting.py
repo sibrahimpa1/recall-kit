@@ -47,7 +47,12 @@ class Forgetter:
         return bytes.fromhex(self.key_file.read_text().strip())
 
     def digest(self, text: str) -> str:
-        return hmac.new(self._key(), normalize(text).encode(), hashlib.sha256).hexdigest()
+        return hmac.new(self._key(), f"2|{normalize(text)}".encode(), hashlib.sha256).hexdigest()
+
+    def _digests(self, text: str) -> set[str]:
+        """The digest, and the one that versions before 0.4 wrote for the same text."""
+        old = " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+        return {self.digest(text), hmac.new(self._key(), old.encode(), hashlib.sha256).hexdigest()}
 
     def buried(self) -> list[dict[str, Any]]:
         return read_jsonl(self.tombstones)
@@ -56,8 +61,8 @@ class Forgetter:
         rows = self.buried()
         if not rows:
             return None
-        mark = self.digest(text)
-        return next((r for r in reversed(rows) if r.get("digest") == mark), None)
+        marks = self._digests(text)
+        return next((r for r in reversed(rows) if r.get("digest") in marks), None)
 
     def bury(self, mems: list[Memory]) -> None:
         """Written before anything is erased, so a crash cannot lose the fact that it was asked for."""
@@ -70,7 +75,7 @@ class Forgetter:
 
     # ---- plan ----------------------------------------------------------------------
     def plan(self, mem_id: str) -> dict[str, Any]:
-        victims = self.store.chain(mem_id)
+        victims = self.store.family(mem_id)
         ids = {m.id for m in victims}
         commits = {c["commit"] for i in ids for c in self.store.git.file_log(self.store.rel(i))}
         return {
@@ -124,19 +129,21 @@ class Forgetter:
         """Look for the memories again. With the text (only known during the deletion itself) raw bytes
         are searched too; later checks go by id and keyed digest."""
         store, gone, marks = self.store, set(ids), set(digests)
-        needles = [t.encode() for t in texts or []] + [i.encode() for i in ids]
+        files = store.all()
+        texts = [t for t in texts or [] if overlap([t], t) or not self._ordinary(t, files)]
+        needles = [t.encode() for t in texts] + [i.encode() for i in ids]
         layers: list[dict[str, Any]] = []
 
         def layer(name: str, looked_at: int, unit: str, found: list[str]) -> None:
             row = {"name": name, "looked_at": looked_at, "unit": unit, "found": sorted(set(found))}
             layers.append({**row, "ok": not found})
 
-        files = store.all()
-        hits = [m.id for m in files if m.id in gone or self.digest(m.content) in marks]
+        hits = [m.id for m in files if m.id in gone or self._digests(m.content) & marks]
+        hits += [p.name for p in store.unreadable() if any(n in p.read_bytes() for n in needles)]
         layer("Memory files", len(files), "files", hits)
 
         rows = store.index.rows()
-        hits = [r["id"] for r in rows if r["id"] in gone or self.digest(r["content"]) in marks]
+        hits = [r["id"] for r in rows if r["id"] in gone or self._digests(r["content"]) & marks]
         for table in ("memories_fts", "vectors"):
             hits += sorted(store.index.all_ids(table) & gone)
         hits += [i for a, b, _ in store.index.conflicts() for i in (a, b) if i in gone]
@@ -158,13 +165,18 @@ class Forgetter:
             blobs += 1
             try:
                 m = Memory.from_markdown(body.decode())
-                match = m.id in gone or self.digest(m.content) in marks
+                match = m.id in gone or bool(self._digests(m.content) & marks)
             except Exception:  # not a memory file
                 match = False
-            if match or any(t.encode() in body for t in texts or []):
+            if match or any(t.encode() in body for t in texts):
                 bad.append(sha[:10])
         layer("Git objects, packed and loose", blobs, "objects", bad)
         return layers
+
+    def _ordinary(self, text: str, files: list[Memory]) -> bool:
+        """A word or two that other memories use as well. Finding its bytes says nothing; the search by
+        id and digest still does."""
+        return any(text in m.content for m in files if m.content != text)
 
     # ---- receipts ------------------------------------------------------------------------
     def write_receipt(
@@ -255,8 +267,14 @@ def registry(home: Path) -> dict[str, dict[str, Any]]:
 
 
 def register(home: Path, name: str, entry: dict[str, Any]) -> None:
-    rows = registry(home)
-    rows[name] = entry
+    _save_registry(home, {**registry(home), name: entry})
+
+
+def unregister(home: Path, paths: set[str]) -> None:
+    _save_registry(home, {n: b for n, b in registry(home).items() if b["path"] not in paths})
+
+
+def _save_registry(home: Path, rows: dict[str, dict[str, Any]]) -> None:
     tmp = home / "backups.tmp"
     tmp.write_text(json.dumps(rows, indent=1))
     tmp.replace(home / "backups.json")

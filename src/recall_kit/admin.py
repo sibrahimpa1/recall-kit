@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from .models import Memory
-from .projects import ProjectBoard
+from .projects import ProjectBoard, local_day
 from .store import MemoryStore
 
 STALE_DAYS = 14
@@ -23,7 +23,7 @@ def daily_brief(
     allow: Callable[[Memory], bool] = lambda _m: True,
     allow_project: Callable[[str], bool] = lambda _s: True,
 ) -> dict[str, Any]:
-    today = today or datetime.now(UTC).date()
+    today = today or date.today()
     board = ProjectBoard(store)
     overdue, due_soon, stale, blocked = [], [], [], []
     for slug in board.slugs():
@@ -46,8 +46,7 @@ def daily_brief(
             elif due <= today + timedelta(days=horizon_days):
                 due_soon.append(row)
         if p["status"] in ("active", "blocked"):
-            updated = datetime.fromisoformat(p["updated"].replace("Z", "+00:00")).date()
-            age = (today - updated).days
+            age = (today - local_day(p["updated"])).days
             if age >= stale_days:
                 stale.append({"project": slug, "days_since_update": age, "status": p["status"]})
         open_blockers = [b for b in p["blockers"] if not b.get("resolved")]
@@ -135,9 +134,9 @@ def followups_ics(store: MemoryStore, *, include_done: bool = False) -> str:
                 f"DTSTAMP:{stamp}",
                 f"DTSTART;VALUE=DATE:{due.strftime('%Y%m%d')}",
                 f"DTEND;VALUE=DATE:{(due + timedelta(days=1)).strftime('%Y%m%d')}",
-                f"SUMMARY:{_escape(f'[{p["name"]}] {f["text"]}')}",
+                f"SUMMARY:{_escape(f'{"Done: " if f.get("done") else ""}[{p["name"]}] {f["text"]}')}",
                 f"DESCRIPTION:{_escape(f'Follow-up {f["id"]} in project {slug}' + (f' — owner: {f["owner"]}' if f.get('owner') else ''))}",
-                f"STATUS:{'COMPLETED' if f.get('done') else 'CONFIRMED'}",
+                "STATUS:CONFIRMED",  # an event has no "completed", only a to-do does
                 "BEGIN:VALARM",
                 "ACTION:DISPLAY",
                 "DESCRIPTION:Follow-up due",

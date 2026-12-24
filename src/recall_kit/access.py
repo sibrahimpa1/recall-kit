@@ -18,6 +18,7 @@ owner: a typo must not open the store.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -30,21 +31,39 @@ from .projects import ProjectBoard
 from .safety import fold
 from .store import MemoryStore, StoreError
 
+
+def _any_case(words: str) -> str:
+    """The patterns also run in the demo page, where one part of a pattern cannot ignore case."""
+    return "".join(f"[{c.upper()}{c}]" if c.isalpha() else c for c in words)
+
+
+_SIGNS = "[$€£¥₹₽₺₩₴₪₿]"
+_CODES = _any_case(
+    "usd|eur|gbp|chf|bam|rsd|pln|czk|huf|sek|nok|dkk|jpy|cny|inr|aud|cad|nzd|sgd|hkd|aed|uah|zar|brl|mxn"
+)
+_NAMES = _any_case("euros?|dollars?|pounds?|francs?|zł|kč|kr|lei")
+_NUMBER = r"(?:\d{1,3}(?:[   ]\d{3})+(?!\d)|\d+(?:[.,'’]\d+)*)(?:[.,]\d+)?"
+_SCALE = r"(?:\s?(?:" + _any_case("k|m|mn|mio|bn|thousand|million|billion") + r")\b)?"
 MASKS: dict[str, re.Pattern[str]] = {
     "email": re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"),
-    "link": re.compile(r"\bhttps?://\S+", re.I),
+    "link": re.compile(r"\b(?:https?://|www\.)\S+", re.I),
+    # KM is the Bosnian mark, km a distance
     "amount": re.compile(
-        r"(?:[$€£¥]|\b(?:usd|eur|gbp|chf|bam|km)\b)\s?\d[\d.,]*(?:\s?(?:k|m|bn)\b)?"
-        r"|\b\d[\d.,]*(?:\s?(?:k|m|bn))?\s?(?:[€$£¥]|(?:usd|eur|gbp|chf|bam|euros?|dollars?|pounds?)\b)",
-        re.I,
+        rf"(?:{_SIGNS}|\b(?:{_CODES}|KM)\b)\s?{_NUMBER}{_SCALE}"
+        rf"|\b{_NUMBER}{_SCALE}\s?(?:{_SIGNS}|(?:{_CODES}|{_NAMES}|KM)\b)"
     ),
-    # not a date like 2026-11-03
     "phone": re.compile(
-        r"(?<![\w-])(?!(?:19|20)\d\d-\d\d-\d\d)\+?\d{1,4}(?:[ ()/-]{1,2}\d{2,4}){2,5}(?![\w-])"
+        r"(?<![\w-])(?:"
+        r"\+\d[\d ()./-]{5,}\d"  # +387 61 123 456, +38761123456
+        r"|\(?(?!(?:19|20)\d\d-\d\d-\d\d)\d{1,4}(?:[ ()/-]{1,2}\d{2,4}){2,5}"  # groups, but not 2026-11-03
+        r"|0\d{1,3}[ /-]\d{5,8}|0\d{7,13}"  # 061 123456, 061123456
+        r"|\d{3}\.\d{3}\.\d{4}|\d{3}-\d{4}"  # 555.014.2233, 555-0142
+        r")(?![\w-])"
     ),
 }
 _CLIENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _WORD = re.compile(r"\w+")
+_STAND_IN = re.compile(r"\[(?:email|link|amount|phone|hidden)\]")
 # the only strings that carry stored text; everything else in a reply is ids, dates and states
 _TEXT_KEYS = frozenset(
     {
@@ -58,6 +77,8 @@ _TEXT_KEYS = frozenset(
         "markdown",
         "project_name",
         "query",
+        "tags",
+        "key",
     }
 )
 
@@ -105,16 +126,19 @@ class View:
     def redact(self, text: str) -> tuple[str, list[str]]:
         """Replace masked values with [email], [amount], ... and say which kinds were replaced."""
         kinds = []
+        # an invisible character inside a value would hide it from the patterns, not from the reader
+        out = "".join(c for c in text if unicodedata.category(c) != "Cf")
         for kind, pattern in MASKS.items():
             if kind in self.mask:
-                text, n = pattern.subn(f"[{kind}]", text)
+                out, n = pattern.subn(f"[{kind}]", out)
                 if n:
                     kinds.append(kind)
         for term in self.terms:
-            text, n = re.subn(rf"(?<!\w){re.escape(term)}(?!\w)", "[hidden]", text, flags=re.I)
+            words = r"\s+".join(re.escape(w) for w in term.split())  # also across a line break
+            out, n = re.subn(rf"(?<!\w){words}(?!\w)", "[hidden]", out, flags=re.I)
             if n and "hidden" not in kinds:
                 kinds.append("hidden")
-        return text, kinds
+        return (out, kinds) if kinds else (text, kinds)
 
     def redact_tree(self, value: Any, key: str = "") -> Any:
         if not self.masks:
@@ -143,7 +167,11 @@ class Views:
             return {}
         try:
             raw = yaml.safe_load(self.path.read_text()) or {}
-            return {str(name): self._parse(str(name), entry or {}) for name, entry in raw.items()}
+            for name, entry in raw.items():
+                # "projects:" with nothing after it: the list is still to be written, not "everything"
+                if entry is None or any(v is None for v in entry.values()):
+                    raise StoreError(f"{name} has a setting without a value")
+            return {str(name): self._parse(str(name), entry) for name, entry in raw.items()}
         except (yaml.YAMLError, AttributeError, TypeError, StoreError) as exc:
             raise StoreError("access.yaml cannot be read, so no client gets access; fix the file") from exc
 
@@ -202,8 +230,10 @@ class Views:
     def _write(self, views: dict[str, View]) -> None:
         data = {}
         for name, v in sorted(views.items()):
-            entry = {k: x for k, x in v.public().items() if k != "client" and x is not None and x != []}
-            data[name] = {k: x for k, x in entry.items() if not (k == "unfiled" and x is True)}
+            entry = {k: x for k, x in v.public().items() if k != "client" and x is not None}
+            # an empty list of projects or types means none of them, so it has to be written down
+            idle = [k for k in ("hide_tags", "mask", "terms") if not entry[k]] + ["unfiled"] * v.unfiled
+            data[name] = {k: x for k, x in entry.items() if k not in idle}
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
         tmp.replace(self.path)
@@ -240,13 +270,13 @@ class ClientStore:
     # ---- helpers ------------------------------------------------------------
     def _visible(self, mem_id: str) -> Memory:
         missing = StoreError(f"memory {mem_id} not found")
-        m = self.store.load(mem_id)
+        m = self.store._try(mem_id)
         if m is None or not self.view.allows(m) or not self.view.allows(self.store.head_of(mem_id)):
             raise missing
         return m
 
     def _may_see(self, mem_id: str) -> bool:
-        m = self.store.load(mem_id)
+        m = self.store._try(mem_id)
         return m is not None and self.view.allows(m)
 
     def _item(self, item: dict[str, Any]) -> dict[str, Any]:
@@ -275,11 +305,22 @@ class ClientStore:
         asked = {_stem(w): w for w in _WORD.findall(fold(query)) if w.lower() not in STOPWORDS}
         hidden: set[str] = set()
         for r in items:
-            shown = self.view.redact(r["content"])[0]
-            secret = {_stem(w) for w in _WORD.findall(fold(r["content"]))}
+            text = " \n".join([r["content"], *r["tags"], r["project"] or ""])  # what the index searches
+            shown = self.view.redact(text)[0]
+            secret = {_stem(w) for w in _WORD.findall(fold(text))}
             secret -= {_stem(w) for w in _WORD.findall(fold(shown))}
             hidden |= {w for s, w in asked.items() if s in secret}
         return hidden
+
+    def sendable(self, *texts: str | None) -> None:
+        """A client that copies a masked text back would replace the real value with "[amount]"."""
+        for text in texts:
+            hit = _STAND_IN.search(text or "") if self.view.masks else None
+            if hit:
+                raise StoreError(
+                    f"not saved: {hit[0]} stands for a value you cannot see, and saving it would erase that"
+                    " value; ask the user to make this change"
+                )
 
     # ---- memories -------------------------------------------------------------
     def recall(self, query: str, *, k: int = 5, **kw: Any) -> dict[str, Any]:
@@ -314,7 +355,8 @@ class ClientStore:
 
     def remember(self, content: str, **kw: Any) -> dict[str, Any]:
         probe = Memory("", kw.get("type", "fact"), content, "", "", "", tags=kw.get("tags") or [])
-        probe.project = kw.get("project")
+        probe.project = (kw.get("project") or "").strip() or None
+        self.sendable(content, kw.get("source"), kw.get("rationale"))
         if why := self.view.refusal(probe):
             raise StoreError(f"{self.view.client} has no access to {why}; the memory was not saved")
         key = kw.get("key")
@@ -325,6 +367,9 @@ class ClientStore:
             return {"status": res["status"], "message": "nothing was saved"}
         if "current" in res and not self._may_see(res["current"]["id"]):
             del res["current"]
+        return self._own_conflicts(res)
+
+    def _own_conflicts(self, res: dict[str, Any]) -> dict[str, Any]:
         if "conflicts" in res:
             res["conflicts"] = [c for c in res["conflicts"] if self._may_see(c["id"])]
             if not res["conflicts"]:
@@ -334,16 +379,19 @@ class ClientStore:
 
     def correct(self, mem_id: str, content: str, **kw: Any) -> dict[str, Any]:
         self._visible(mem_id)
-        return self.store.correct(mem_id, content, actor=self.actor, **kw)
+        self.sendable(content, kw.get("source"), kw.get("reason"))
+        res = self.store.correct(mem_id, content, actor=self.actor, **kw)
+        return self._own_conflicts(res)
 
     def resolve(self, ids: list[str], action: str, **kw: Any) -> dict[str, Any]:
         for i in ids:
             self._visible(i)
+        self.sendable(kw.get("content"), kw.get("source"), kw.get("reason"))
         return self.store.resolve(ids, action, actor=self.actor, **kw)
 
     def _forgettable(self, mem_id: str) -> None:
         self._visible(mem_id)
-        if not all(self.view.allows(m) for m in self.store.chain(mem_id)):
+        if not all(self.view.allows(m) for m in self.store.family(mem_id)):
             raise StoreError(f"memory {mem_id} not found")
 
     def forget_plan(self, mem_id: str) -> dict[str, Any]:

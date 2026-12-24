@@ -4,7 +4,7 @@
 //   - receipts are not signed
 
 import { Index, cosine, fuse, hash64 } from "./search.js";
-import { Rules, compile, fold, normalize, same, strip, words } from "./rules.js";
+import { Rules, compile, fold, normalize, same, strip, visible, words } from "./rules.js";
 
 export class StoreError extends Error {}
 const OWNER = "you";
@@ -13,6 +13,8 @@ const EMPTY = { status: "active", supersedes: [], superseded_by: null, tags: [],
   quarantined: false, quarantine_reason: null, pending_supersedes: [] };
 const LIMITS = { min_similarity: [0, 1], min_coverage: [0, 1], vector_weight: [0, 10] };
 
+// "Due today" goes by the day where the reader is
+const localDay = (iso) => { const d = new Date(iso); return new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())).toISOString().slice(0, 10); };
 const copy = (x) => structuredClone(x);
 const uniq = (list) => [...new Set(list)];
 function round(x, n) { // as in Python: an exact tie goes to the even digit
@@ -166,12 +168,16 @@ export class Store {
   }
   make(fields, now) { return full({ id: `mem_${this.hex(5)}`, created: now, updated: now, confidence: 0.9, ...fields }); }
 
+  forgotten(text) { return this.s.buried.findLast((r) => r.digest && r.digest === this.digest(text)); }
+  refused(gone) { return { status: "rejected_forgotten", message: `this was deleted on request on ${gone.ts.slice(0, 10)} and was not saved again` }; }
+
   remember({ content, source, type = "fact", project = null }) {
+    project = strip(project || "") || null;
     [content, source] = this.checked(content, source);
     if (!this.rules.raw.types.includes(type)) throw new StoreError(`type must be one of ${this.rules.raw.types.join(", ")}`);
     return this.change((now) => {
-      const gone = this.s.buried.findLast((r) => r.digest && r.digest === this.digest(content));
-      if (gone) return { status: "rejected_forgotten", message: `this was deleted on request on ${gone.ts.slice(0, 10)} and was not saved again` };
+      const gone = this.forgotten(content);
+      if (gone) return this.refused(gone);
       const mark = normalize(content);
       for (const id of this.index.rows.keys()) {
         const old = this.get(id);
@@ -181,7 +187,7 @@ export class Store {
         return { status: "rejected_stale", id, current: { id: head.id, content: head.content }, message: "this text was corrected earlier; pass force=true to re-assert it" };
       }
       const why = this.rules.screen(content, source, project);
-      const m = this.make({ type, content, source, project: project || null, quarantined: Boolean(why), quarantine_reason: why }, now);
+      const m = this.make({ type, content, source, project, quarantined: Boolean(why), quarantine_reason: why }, now);
       this.write(m);
       const conflicts = why ? [] : this.detect(m);
       const operation = this.record("remember", OWNER, { before: {}, created: [m.id], quarantined: m.quarantined });
@@ -200,10 +206,14 @@ export class Store {
 
   correct({ id, content, source, reason }) {
     reason = reason || null;
+    if (this.get(id).status === "superseded") throw new StoreError("this was changed since you opened it; look at the current version first");
     [content, source] = this.checked(content, source, reason);
     return this.change((now) => {
       const old = this.head(id);
       if (old.quarantined) throw new StoreError("cannot correct a quarantined memory; approve or forget it");
+      if (content === old.content) return { status: "unchanged", id: old.id, message: "this is the current text already" };
+      const gone = this.forgotten(content);
+      if (gone) return this.refused(gone);
       const m = this.make({ type: old.type, content, source, confidence: Math.max(old.confidence, 0.9), tags: old.tags, project: old.project, key: old.key, rationale: reason }, now);
       const why = this.rules.screen(content, source, reason);
       if (why) {
@@ -220,19 +230,29 @@ export class Store {
       this.commit();
       this.index.upsert(old);
       this.index.upsert(m);
-      return { status: "corrected", id: m.id, supersedes: old.id, operation, redirected_from: id === old.id ? null : id };
+      const conflicts = this.detect(m, [old.id]), out = { status: "corrected", id: m.id, supersedes: old.id, operation, redirected_from: id === old.id ? null : id };
+      for (const other of conflicts) this.addConflict(m.id, other, now);
+      if (conflicts.length) {
+        out.conflicts = conflicts.map((i) => ({ id: i, content: this.get(i).content }));
+        out.message = "the new text disagrees with another memory";
+      }
+      return out;
     });
+  }
+
+  // What approving a held memory would take over from, as things stand now
+  replacedBy(held) {
+    const heads = held.pending_supersedes.filter((i) => this.find_(i)).map((i) => this.head(i));
+    const found = new Map([...heads, ...(held.key ? this.slot(held.key) : [])].map((h) => [h.id, h]));
+    return [...found.values()].filter((h) => h.id !== held.id);
   }
 
   approve({ id }) {
     return this.change((now) => {
       const m = this.get(id);
       if (!m.quarantined) throw new StoreError(`${id} is not quarantined`);
-      const before = { [id]: this.held(m) };
+      const before = { [id]: this.held(m) }, olds = new Map(this.replacedBy(m).map((h) => [h.id, h]));
       Object.assign(m, { quarantined: false, quarantine_reason: null, updated: now });
-      const heads = m.pending_supersedes.filter((i) => this.find_(i)).map((i) => this.head(i));
-      const olds = new Map([...heads, ...(m.key ? this.slot(m.key) : [])].map((h) => [h.id, h]));
-      olds.delete(id);
       for (const h of olds.values()) before[h.id] = this.held(h);
       m.pending_supersedes = [];
       this.replace([...olds.values()], m, now);
@@ -253,6 +273,8 @@ export class Store {
       [content, source] = this.checked(content, source);
       const why = this.rules.screen(content, source);
       if (why) throw new StoreError(`the merged text was not saved: it looks like ${why}`);
+      const gone = this.forgotten(content);
+      if (gone) throw new StoreError(this.refused(gone).message);
     }
     return this.change((now) => {
       const mems = ids.map((i) => this.get(i));
@@ -447,7 +469,7 @@ export class Store {
   }
   heldBack() {
     return this.all().filter((m) => m.quarantined && m.status === "active")
-      .map((m) => ({ ...this.item(m), replaces: m.pending_supersedes.map((i) => this.find_(i)).filter(Boolean).map((o) => this.item(o)) }))
+      .map((m) => ({ ...this.item(m), replaces: this.replacedBy(m).map((o) => this.item(o)) }))
       .sort(desc((i) => [i.source.updated]));
   }
 
@@ -480,7 +502,7 @@ export class Store {
     const order = strip(query) ? this.recall(query, { allow }).results.map((r) => r.id) : [];
     const rank = new Map(sig.keyword.map(([id], n) => [id, n + 1])), sims = new Map(sig.vector);
     const asked = uniq(words(query.toLowerCase())).filter((w) => !this.rules.stopwords.has(w));
-    const hits = new Map(asked.map((w) => [w, new Set(this.index.words(w, 1000).map(([id]) => id))]));
+    const hits = new Map(asked.map((w) => [w, new Set(this.index.words(w).map(([id]) => id))]));
     const near = sig.vector.slice(0, 8).filter(([, s]) => s > 0).map(([id]) => id);
     const rows = uniq([...order, ...fused.keys(), ...sig.keyword.slice(0, 12).map(([id]) => id), ...near]).map((id) => {
       const m = this.get(id), head = this.head(id), similarity = sims.get(id) || 0, coverage = sig.coverage.get(id) || 0;
@@ -589,13 +611,17 @@ export class Store {
   backups(ids) {
     return Object.entries(this.s.backups).sort(desc((b) => [b[0]])).map(([name, b]) => ({ name, created: b.created, ids: byId(b.ids.filter((i) => ids.includes(i))), sample: true })).filter((b) => b.ids.length);
   }
+  // A correction that is still held back never became a version: throwing it out leaves the memory it wanted to replace
+  family(id) {
+    const m = this.get(id);
+    return m.quarantined && m.pending_supersedes.length ? [m] : this.chain(id);
+  }
   plan(id) {
-    const victims = this.chain(id);
+    const victims = this.family(id);
     return { id, demo: true, versions: victims.map((m) => ({ id: m.id, content: m.content, status: m.status, created: m.created })), mentions: this.mentions(victims), backups: this.backups(victims.map((m) => m.id)) };
   }
   forget({ id }) {
-    const victims = this.chain(id);
-    if (!victims.length) throw new StoreError(`memory ${id} not found`);
+    const victims = this.family(id);
     const ids = victims.map((m) => m.id), texts = victims.map((m) => m.content), sample = ids.some((i) => this.commitOf(i));
     const receipt = this.change((now) => {
       const mentions = this.mentions(victims).filter((m) => m.where !== "check"), digests = victims.map((m) => this.digest(m.content));
@@ -639,10 +665,10 @@ export class Store {
 
   // ---- the rest of the page ------------------------------------------------------------------------
   resume(slug) {
-    const { data: p, commit } = this.s.projects[slug], today = this.now().slice(0, 10), open = (list, flag) => list.filter((x) => !x[flag]);
+    const { data: p, commit } = this.s.projects[slug], today = localDay(this.now()), open = (list, flag) => list.filter((x) => !x[flag]);
     const current = (type) => this.find({ type, project: slug, held: false }).slice(0, 5).map((m) => this.item(m));
     return copy({ project: p.name, slug, status: p.status, summary: p.summary || "", last_update: p.updated,
-      days_since_update: Math.round((Date.parse(today) - Date.parse(p.updated.slice(0, 10))) / 864e5), last_status_note: p.status_log[p.status_log.length - 1] || null,
+      days_since_update: Math.round((Date.parse(today) - Date.parse(localDay(p.updated))) / 864e5), last_status_note: p.status_log[p.status_log.length - 1] || null,
       open_blockers: open(p.blockers, "resolved"), next_steps: open(p.next_steps, "done"),
       followups: open(p.followups, "done").sort(asc((f) => [f.due])).map((f) => ({ ...f, overdue: f.due < today })),
       recent_decisions: current("decision"), context: current("project"), source: { file: `projects/${slug}.md`, commit } });
@@ -666,7 +692,7 @@ export class Store {
     for (const m of mems) if (m.status === "active") by_type[m.type] = (by_type[m.type] || 0) + 1;
     return {
       stats: { active: mems.filter((m) => m.status === "active").length, superseded: mems.filter((m) => m.status === "superseded").length,
-        quarantined: mems.filter((m) => m.quarantined).length, by_type, embedder: this.rules.raw.embedder.name },
+        quarantined: mems.filter((m) => m.quarantined && m.status === "active").length, by_type, embedder: this.rules.raw.embedder.name },
       history: { first: dates[0] ?? null, last: dates[dates.length - 1] ?? null }, demo: true, read_only: false,
       waiting: this.groups().length + this.heldBack().length, projects: byId(Object.keys(this.s.projects)).map((slug) => ({ slug, name: this.s.projects[slug].data.name })),
       clients: this.clients(), types: this.rules.raw.types,
@@ -698,8 +724,9 @@ export class Store {
     return { ...out, seen_by: this.clients().map((name) => { const v = this.view(name), withheld = v.refusal(m); return { client: name, withheld, masked: withheld ? [] : v.redact(m.content)[1] }; }) };
   }
   access() {
-    const wrote = Object.values(this.writers());
-    return { clients: this.clients().map((name) => {
+    const wrote = Object.values(this.writers()), named = Object.fromEntries(Object.entries(this.s.projects).map(([s, p]) => [s, p.data.name]));
+    const used = [...this.find().map((m) => m.project).filter(Boolean), ...Object.values(this.s.access).flatMap((v) => v.projects || [])];
+    return { projects: byId(uniq([...Object.keys(named), ...used])).map((slug) => ({ slug, name: named[slug] || slug })), clients: this.clients().map((name) => {
       const v = this.view(name), rows = v.preview();
       return { ...v.public(), limited: name in this.s.access, sees: rows.filter((r) => !r.withheld).length, of: rows.length, wrote: wrote.filter((w) => w === name).length };
     }), tags: byId(uniq(this.find().flatMap((m) => m.tags))) };
@@ -758,13 +785,15 @@ function suggestion(list) {
   return [newest, days ? `Newer by ${days} day${days === 1 ? "" : "s"}` : "Saved last"];
 }
 
+const words_ = (term) => strip(term).split(compile({ source: "\\s+" })).map((w) => w.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&"));
+
 // One client's part of the store, as in access.py
 class View {
   constructor(store, client, entry = {}) {
     const names = (f) => (entry[f] ? uniq(entry[f].map(strip).filter(Boolean)) : null);
     Object.assign(this, { store, client, projects: names("projects"), unfiled: entry.unfiled ?? true, types: names("types"),
       hide_tags: names("hide_tags") || [], mask: names("mask") || [], terms: names("terms") || [] });
-    this.hidden = this.terms.map((t) => compile({ source: `(?<!\\w)${t.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&")}(?!\\w)`, flags: "i" }));
+    this.hidden = this.terms.map((t) => compile({ source: `(?<!\\w)${words_(t).join("\\s+")}(?!\\w)`, flags: "i" }));
   }
   public() { const { client, projects, unfiled, types, hide_tags, mask, terms } = this; return { client, projects, unfiled, types, hide_tags, mask, terms }; }
   refusal(m) {
@@ -775,10 +804,11 @@ class View {
   }
   sees(id) { const m = this.store.find_(id); return Boolean(m) && !this.refusal(m); }
   redact(text) {
-    const kinds = new Set(), put = (pattern, kind) => { text = text.replace(pattern, () => { kinds.add(kind); return `[${kind}]`; }); };
+    const kinds = new Set(), given = text, put = (pattern, kind) => { text = text.replace(pattern, () => { kinds.add(kind); return `[${kind}]`; }); };
+    text = visible(text);
     for (const [kind, pattern] of this.store.rules.masks) if (this.mask.includes(kind)) put(pattern, kind);
     for (const pattern of this.hidden) put(pattern, "hidden");
-    return [text, [...kinds]];
+    return [kinds.size ? text : given, [...kinds]];
   }
   tree(value, key = "") {
     if (Array.isArray(value)) return value.map((v) => this.tree(v, key));
@@ -806,7 +836,7 @@ class View {
       const wide = this.store.recall(query, { ...opts, k: 50, allow }).results, asked = new Map(words(fold(query)).filter((w) => !stop.has(w.toLowerCase())).map((w) => [stem(w), w]));
       const drop = new Set();
       for (const r of wide) {
-        const shown = new Set(words(fold(this.redact(r.content)[0])).map(stem)), secret = new Set(words(fold(r.content)).map(stem).filter((w) => !shown.has(w)));
+        const text = [r.content, ...r.tags, r.project || ""].join(" \n"), shown = new Set(words(fold(this.redact(text)[0])).map(stem)), secret = new Set(words(fold(text)).map(stem).filter((w) => !shown.has(w)));
         for (const [s, w] of asked) if (secret.has(s)) drop.add(w);
       }
       if (drop.size) {

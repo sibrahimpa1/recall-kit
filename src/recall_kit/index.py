@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS conflicts (
 );
 """
 
+VERSION = 2  # raised when `chash` or a column changes meaning; the store then rebuilds the index
 _TOKEN = re.compile(r"\w+", re.UNICODE)
 # Function words carry no topic: without this, "what is the gate code" keyword-matches every
 # memory that contains "the".
@@ -121,9 +122,15 @@ class Index:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA secure_delete=ON")
         self.db.executescript(SCHEMA)
+        if not self.db.execute("SELECT 1 FROM memories LIMIT 1").fetchone():
+            self.db.execute(f"PRAGMA user_version={VERSION}")
         # SQLite >= 3.42: deleted FTS rows are scrubbed from the inverted index immediately
         with contextlib.suppress(sqlite3.OperationalError):
             self.db.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1)")
+
+    @property
+    def outdated(self) -> bool:
+        return self.db.execute("PRAGMA user_version").fetchone()[0] != VERSION
 
     def close(self) -> None:
         self.db.close()
@@ -188,6 +195,7 @@ class Index:
     def clear(self) -> None:
         self.db.executescript(
             "DELETE FROM memories; DELETE FROM memories_fts; DELETE FROM vectors; DELETE FROM conflicts;"
+            f"PRAGMA user_version={VERSION};"
         )
 
     def add_conflict(self, a: str, b: str, when: str) -> None:
@@ -214,13 +222,14 @@ class Index:
         out = self.db.execute("SELECT a, b FROM conflicts WHERE a=? OR b=?", (mem_id, mem_id))
         return [r["b"] if r["a"] == mem_id else r["a"] for r in out]
 
-    def fts(self, query: str, limit: int = 50) -> list[tuple[str, float]]:
+    def fts(self, query: str) -> list[tuple[str, float]]:
+        """Every match: a cut here would come before the filters by project, type and client."""
         tokens = [t for t in _TOKEN.findall(query) if t.lower() not in STOPWORDS]
         if not tokens:
             return []
         match = " OR ".join('"' + t.replace('"', "") + '"' for t in tokens)
-        sql = "SELECT id, bm25(memories_fts) AS s FROM memories_fts WHERE memories_fts MATCH ? ORDER BY s LIMIT ?"
-        return [(r["id"], -r["s"]) for r in self.db.execute(sql, (match, limit))]
+        sql = "SELECT id, bm25(memories_fts) AS s FROM memories_fts WHERE memories_fts MATCH ? ORDER BY s"
+        return [(r["id"], -r["s"]) for r in self.db.execute(sql, (match,))]
 
     def coverage(self, query: str) -> dict[str, float]:
         """Share of the query's topic words (IDF-weighted) that each memory contains, 0..1.
@@ -243,14 +252,14 @@ class Index:
                 out[mem_id] = out.get(mem_id, 0.0) + weights[tok] / total
         return out
 
-    def vector_search(self, query: str, limit: int = 50) -> list[tuple[str, float]]:
+    def vector_search(self, query: str) -> list[tuple[str, float]]:
         q = self.embedder.embed_query(query)
         scored = [
             (r["id"], cosine(q, unpack(r["vec"])))
             for r in self.db.execute("SELECT id, vec FROM vectors WHERE model=?", (self.embedder.name,))
         ]
         scored.sort(key=lambda x: x[1], reverse=True)
-        return scored[:limit]
+        return scored
 
     def vector(self, mem_id: str) -> list[float] | None:
         row = self.db.execute("SELECT vec FROM vectors WHERE id=?", (mem_id,)).fetchone()

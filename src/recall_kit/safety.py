@@ -56,7 +56,9 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 _NUM = re.compile(r"(?<!\w)\d+(?:[.,:/-]\d+)*")
 _NEG = re.compile(r"\b(not|never|no longer|isn't|doesn't|don't|won't|cannot|can't|stopped)\b", re.I)
 _WS = re.compile(r"\s+")
-_PUNCT = re.compile(r"[^\w\s]")
+# punctuation that changes what a text says: C++ and C#, 5%, -5
+_SIGN = re.compile(r"(?<=\w)[+#]+(?!\w)|%|(?<!\S)-(?=\d)")
+_NO_SIGN = frozenset("+|~©®")
 
 
 def fold(text: str) -> str:
@@ -83,7 +85,21 @@ def screen(*texts: str | None) -> str | None:
 
 
 def normalize(text: str) -> str:
-    return _WS.sub(" ", _PUNCT.sub(" ", text.lower())).strip()
+    """The text without case, layout and punctuation. Two texts are the same memory when this is equal,
+    so signs that carry meaning stay ($400 is not €400), and so do the vowel signs of scripts that
+    write them as marks."""
+    plain = fold(text).lower()
+    signs = {i for m in _SIGN.finditer(plain) for i in range(*m.span())}
+
+    def keep(i: int, c: str) -> str:
+        if c.isalnum() or c == "_":
+            return c
+        kind = unicodedata.category(c)
+        if kind[0] == "M":
+            return "" if "\ufe00" <= c <= "\ufe0f" else c
+        return f" {c} " if i in signs or (kind in ("Sc", "Sm", "So") and c not in _NO_SIGN) else " "
+
+    return _WS.sub(" ", "".join(keep(i, c) for i, c in enumerate(plain))).strip()
 
 
 def content_hash(text: str) -> str:
