@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 import typer
 from rich.console import Console
@@ -13,9 +13,11 @@ from rich.markdown import Markdown
 from rich.markup import escape
 from rich.table import Table
 
-from . import admin, backup
+from . import admin, backup, tuning
+from .access import Views
 from .auth import new_token
 from .projects import ProjectBoard, _parse_day
+from .review import operations
 from .store import MemoryStore, StoreError
 
 app = typer.Typer(
@@ -26,6 +28,10 @@ project_app = typer.Typer(
 )
 backup_app = typer.Typer(help="Encrypted backups (RECALL_BACKUP_PASSPHRASE).", no_args_is_help=True)
 token_app = typer.Typer(help="Scoped API tokens for the HTTP server.", no_args_is_help=True)
+access_app = typer.Typer(help="What each client may see.", no_args_is_help=True)
+check_app = typer.Typer(help="Questions with known answers, and recall settings.", no_args_is_help=True)
+app.add_typer(access_app, name="access")
+app.add_typer(check_app, name="check")
 app.add_typer(project_app, name="project")
 app.add_typer(backup_app, name="backup")
 app.add_typer(token_app, name="token")
@@ -54,7 +60,7 @@ def _out(data: Any, as_json: bool = True) -> None:
         console.print(data)
 
 
-def _fail(exc: Exception) -> None:
+def _fail(exc: Exception) -> NoReturn:
     console.print(f"[red]error:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
     raise typer.Exit(1)
 
@@ -113,7 +119,7 @@ def recall(
             query, k=k, type=type, project=project, include_superseded=all_versions, as_of=as_of
         )
     except StoreError as exc:
-        return _fail(exc)
+        _fail(exc)
     if as_json:
         return _out(res)
     if not res["results"]:
@@ -157,13 +163,210 @@ def correct(
 def forget(
     mem_id: str, yes: Annotated[bool, typer.Option("--yes", help="Confirm permanent deletion")] = False
 ) -> None:
-    """Permanently delete a memory (all versions, every layer)."""
-    if not yes:
-        _fail(StoreError("permanent deletion: re-run with --yes"))
+    """Permanently delete a memory (all versions, every layer). Without --yes: show what would go."""
     try:
-        _out(_store().forget(mem_id, actor=ACTOR))
+        store = _store()
+        if yes:
+            return _out(store.forget(mem_id, actor=ACTOR))
+        _out(store.forget_plan(mem_id))
     except StoreError as exc:
         _fail(exc)
+    _fail(StoreError("nothing deleted yet; this is permanent: re-run with --yes"))
+
+
+@app.command()
+def receipts(
+    receipt: Annotated[str | None, typer.Argument(help="Check this receipt again, now")] = None,
+) -> None:
+    """Deletion receipts. With an id: is it genuine, and is every layer still clean?"""
+    try:
+        forgetter = _store().forgetter
+        if receipt is None:
+            keep = ("receipt", "ts", "actor", "ids", "ok", "backups", "mentions")
+            return _out([{k: r.get(k) for k in keep} for r in forgetter.list_receipts()])
+        res = forgetter.verify(receipt)
+    except StoreError as exc:
+        _fail(exc)
+    _out(res)
+    if not res["ok"]:
+        raise typer.Exit(1)
+
+
+@app.command()
+def resolve(
+    ids: list[str],
+    keep: Annotated[str | None, typer.Option(help="This one replaces the others")] = None,
+    merge: Annotated[str | None, typer.Option(help="New text that replaces all of them")] = None,
+    both: Annotated[bool, typer.Option("--both", help="Both are true; stop flagging them")] = False,
+    source: str | None = None,
+    reason: str | None = None,
+) -> None:
+    """Settle memories that disagree."""
+    chosen = [a for a, on in (("keep", keep), ("merge", merge), ("both", both)) if on]
+    if len(chosen) != 1:
+        _fail(StoreError("choose one of --keep, --merge or --both"))
+    try:
+        _out(
+            _store().resolve(
+                ids, chosen[0], keep=keep, content=merge, source=source, reason=reason, actor=ACTOR
+            )
+        )
+    except StoreError as exc:
+        _fail(exc)
+
+
+@app.command()
+def undo(operation: str) -> None:
+    """Take back an operation (see `rk log`)."""
+    try:
+        _out(_store().undo(operation, actor=ACTOR))
+    except StoreError as exc:
+        _fail(exc)
+
+
+@app.command("log")
+def log_(limit: int = 20) -> None:
+    """Recent operations: who did what, and whether it can still be undone."""
+    _out(operations(_store(), limit))
+
+
+@app.command()
+def explain(query: str, client: str | None = None, k: Annotated[int, typer.Option("-k")] = 5) -> None:
+    """Why recall answers what it answers: the evidence for every candidate, kept or dropped."""
+    try:
+        store = _store()
+        view = Views(store).get(client) if client else None
+        res = tuning.explain(store, query, k=k, allow=view.allows if view else None, include_withheld=True)
+    except StoreError as exc:
+        _fail(exc)
+    table = Table(title=escape(f"explain: {query!r}"))
+    for col in ("#", "outcome", "meaning", "words", "matched", "content"):
+        table.add_column(col, overflow="fold")
+    for c in res["candidates"]:
+        table.add_row(
+            str(c["position"] or ""),
+            c["outcome"],
+            f"{c['similarity']:.2f}{' *' if c['by_meaning'] else ''}",
+            f"{c['coverage']:.0%}{' *' if c['by_words'] else ''}",
+            escape(" ".join(c["words"])),
+            escape(c["content"]),
+        )
+    console.print(table)
+
+
+# ---- access ------------------------------------------------------------------------------
+@access_app.command("list")
+def access_list() -> None:
+    """Every client with limits. A client that is not listed sees everything."""
+    try:
+        _out([v.public() for v in Views(_store()).all().values()])
+    except StoreError as exc:
+        _fail(exc)
+
+
+@access_app.command("set")
+def access_set(
+    client: str,
+    project: Annotated[list[str] | None, typer.Option(help="Only these projects")] = None,
+    no_unfiled: Annotated[bool, typer.Option("--no-unfiled", help="Hide memories without a project")] = False,
+    type: Annotated[list[str] | None, typer.Option("--type", help="Only these types")] = None,
+    hide_tag: Annotated[list[str] | None, typer.Option()] = None,
+    mask: Annotated[list[str] | None, typer.Option(help="email | phone | amount | link")] = None,
+    term: Annotated[list[str] | None, typer.Option(help="Exact words to mask")] = None,
+) -> None:
+    """Replace what a client may see."""
+    entry = {
+        "projects": project or None,
+        "unfiled": not no_unfiled,
+        "types": type or None,
+        "hide_tags": hide_tag or None,
+        "mask": mask or None,
+        "terms": term or None,
+    }
+    try:
+        _out(Views(_store()).set(client, entry, actor=ACTOR).public())
+    except StoreError as exc:
+        _fail(exc)
+
+
+@access_app.command("remove")
+def access_remove(client: str) -> None:
+    """Remove a client's limits: it sees everything again."""
+    try:
+        Views(_store()).remove(client, actor=ACTOR)
+    except StoreError as exc:
+        _fail(exc)
+
+
+@access_app.command("preview")
+def access_preview(client: str) -> None:
+    """Every current memory as this client gets it."""
+    try:
+        views = Views(_store())
+        rows = views.preview(views.get(client))
+    except StoreError as exc:
+        _fail(exc)
+    table = Table()
+    for col in ("id", "what the client gets"):
+        table.add_column(col, overflow="fold")
+    for r in rows:
+        table.add_row(
+            r["id"],
+            f"[dim]withheld ({escape(r['withheld'])})[/dim]" if r["withheld"] else escape(r["content"]),
+        )
+    console.print(table)
+
+
+# ---- checks and tuning ---------------------------------------------------------------------
+@check_app.command("add")
+def check_add(
+    query: str,
+    expect: Annotated[str | None, typer.Option(help="The memory that should come first")] = None,
+    nothing: Annotated[bool, typer.Option("--nothing", help="Recall should return nothing")] = False,
+) -> None:
+    """Save a question with its right answer."""
+    if bool(expect) == nothing:
+        _fail(StoreError("say what is right: --expect ID or --nothing"))
+    try:
+        _out(tuning.add_check(_store(), query, expect, actor=ACTOR))
+    except StoreError as exc:
+        _fail(exc)
+
+
+@check_app.command("remove")
+def check_remove(check_id: str) -> None:
+    try:
+        tuning.remove_check(_store(), check_id, actor=ACTOR)
+    except StoreError as exc:
+        _fail(exc)
+
+
+@check_app.command("run")
+def check_run() -> None:
+    """Run all checks. Exit code 1 if one fails."""
+    report = tuning.Bench(_store()).report()
+    _out(report)
+    if report["passed"] < report["total"]:
+        raise typer.Exit(1)
+
+
+@check_app.command("tune")
+def check_tune(
+    save: Annotated[bool, typer.Option("--save", help="Use the suggested settings")] = False,
+    reset: Annotated[bool, typer.Option("--reset", help="Back to the defaults")] = False,
+) -> None:
+    """Search the recall settings for the ones that pass the most checks."""
+    store = _store()
+    if reset:
+        return _out(tuning.save_ranking(store, None, actor=ACTOR))
+    try:
+        found = tuning.Bench(store).suggest()
+    except StoreError as exc:
+        _fail(exc)
+    found.pop("checks")
+    if save:
+        tuning.save_ranking(store, tuning.Ranking(**found["suggested"]), actor=ACTOR)
+    _out({**found, "saved": save})
 
 
 @app.command()
@@ -295,7 +498,7 @@ def resume(slug: str, as_json: Annotated[bool, typer.Option("--json")] = False) 
     try:
         b = ProjectBoard(_store()).resume(slug)
     except StoreError as exc:
-        return _fail(exc)
+        _fail(exc)
     if as_json:
         _out(b)
     else:
@@ -308,7 +511,7 @@ def brief(today: str | None = None, as_json: Annotated[bool, typer.Option("--jso
     try:
         b = admin.daily_brief(_store(), today=_parse_day(today) if today else None)
     except StoreError as exc:
-        return _fail(exc)
+        _fail(exc)
     if as_json:
         _out(b)
     else:
@@ -332,10 +535,17 @@ def backup_create(out: Annotated[Path, typer.Option()] = Path("backups")) -> Non
 
 
 @backup_app.command("restore")
-def backup_restore(file: Path, to: Annotated[Path, typer.Option()], force: bool = False) -> None:
-    """Decrypt, extract, verify hashes, rebuild the index, run doctor."""
+def backup_restore(
+    file: Path,
+    to: Annotated[Path, typer.Option()],
+    force: bool = False,
+    forgotten: Annotated[
+        Path | None, typer.Option(help="tombstones.jsonl kept elsewhere: do not bring these back")
+    ] = None,
+) -> None:
+    """Decrypt, extract, verify hashes, drop what was forgotten, rebuild the index, run doctor."""
     try:
-        _out(backup.restore(file, to, force=force))
+        _out(backup.restore(file, to, force=force, forgotten=forgotten))
     except backup.BackupError as exc:
         _fail(exc)
 
@@ -345,6 +555,15 @@ def backup_verify(file: Path) -> None:
     """Prove a backup restores (into a temp dir)."""
     try:
         _out(backup.verify(file))
+    except backup.BackupError as exc:
+        _fail(exc)
+
+
+@backup_app.command("scrub")
+def backup_scrub(file: Path) -> None:
+    """Remove everything this store has forgotten from an older backup file."""
+    try:
+        _out(backup.scrub(file, _store().home))
     except backup.BackupError as exc:
         _fail(exc)
 
@@ -362,7 +581,7 @@ def token_new(
     try:
         secret, line = new_token(name, [s.strip() for s in scopes.split(",")])
     except ValueError as exc:
-        return _fail(exc)
+        _fail(exc)
     console.print("[bold]Client secret[/bold] (shown once, store it in the client's env):")
     typer.echo(secret)
     console.print("[bold]Server entry[/bold] (append to RECALL_TOKENS, separated by ';'):")
@@ -382,7 +601,7 @@ def import_(
     try:
         items = collect(path, origin)
     except (OSError, StoreError) as exc:
-        return _fail(exc)
+        _fail(exc)
     _out(import_items(_store(), items, project=project, dry_run=dry_run, actor=ACTOR))
 
 
@@ -407,10 +626,13 @@ def serve(http: bool = False, host: str = "127.0.0.1", port: int = 8765) -> None
 
 @app.command()
 def demo(reset: bool = False) -> None:
-    """Load fictional sample data (made-up clients and projects)."""
-    from .seed import seed
+    """Load fictional sample data (made-up clients and projects) into an empty store."""
+    from .seed import demo as load
 
-    _out(seed(_store(), reset=reset))
+    try:
+        _out(load(_store(), reset=reset))
+    except StoreError as exc:
+        _fail(exc)
 
 
 if __name__ == "__main__":

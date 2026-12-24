@@ -20,13 +20,17 @@ import tarfile
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+from .forgetting import register
+from .models import utcnow
+from .review import read_jsonl
 
 MAGIC = b"RKBACKUP1"
 EXCLUDE = {"index.sqlite", "index.sqlite-wal", "index.sqlite-shm", ".lock", ".journal"}
@@ -57,7 +61,7 @@ def _locked(home: Path) -> Iterator[None]:
 def _files(home: Path) -> list[Path]:
     out = []
     for p in sorted(home.rglob("*")):
-        if p.is_file() and p.name not in EXCLUDE and not p.name.endswith(".tmp"):
+        if p.is_file() and p.name not in EXCLUDE and p.suffix not in (".tmp", ".rkb", ".part"):
             out.append(p)
     return out
 
@@ -70,25 +74,62 @@ def _manifest(home: Path) -> dict[str, str]:
     }
 
 
-def create(home: Path, out_dir: Path, *, passphrase: str | None = None) -> dict[str, Any]:
-    pw = _passphrase(passphrase)
-    out_dir.mkdir(parents=True, exist_ok=True)
+def _archive(home: Path, created: str) -> tuple[bytes, dict[str, str]]:
     buf = io.BytesIO()
     # hold the store's lock, or a write in progress would be archived half done
     with _locked(home), tarfile.open(fileobj=buf, mode="w:gz") as tar:
         manifest = _manifest(home)
         for p in _files(home):
             tar.add(p, arcname=str(p.relative_to(home)))
-        data = json.dumps({"created": datetime.now(UTC).isoformat(), "files": manifest}).encode()
+        data = json.dumps({"created": created, "files": manifest}).encode()
         info = tarfile.TarInfo("MANIFEST.json")
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue(), manifest
+
+
+def _seal(plain: bytes, pw: bytes) -> bytes:
     salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
-    blob = MAGIC + salt + nonce + AESGCM(_key(pw, salt)).encrypt(nonce, buf.getvalue(), MAGIC)
-    name = f"recall-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}.rkb"
+    return MAGIC + salt + nonce + AESGCM(_key(pw, salt)).encrypt(nonce, plain, MAGIC)
+
+
+def _ids(manifest: dict[str, str]) -> list[str]:
+    return sorted(Path(p).stem for p in manifest if p.startswith("memories/"))
+
+
+def create(home: Path, out_dir: Path, *, passphrase: str | None = None) -> dict[str, Any]:
+    pw = _passphrase(passphrase)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    created = utcnow()
+    plain, manifest = _archive(home, created)
+    blob = _seal(plain, pw)
+    stamp = datetime.fromisoformat(created.replace("Z", "+00:00")).strftime("%Y%m%dT%H%M%SZ")
+    name = f"recall-{stamp}-{secrets.token_hex(3)}.rkb"
     path = out_dir / name
     _write_private(path, blob)
+    with _locked(home):  # so a later `forget` can say which files still hold the memory
+        register(home, name, {"path": str(path.resolve()), "created": created, "ids": _ids(manifest)})
     return {"path": str(path), "bytes": len(blob), "files": len(manifest)}
+
+
+def scrub(path: Path, home: Path, *, passphrase: str | None = None) -> dict[str, Any]:
+    """Take everything the live store has forgotten out of an old backup as well: unpack to a
+    private temporary folder, erase, seal again under the same passphrase, replace the file."""
+    pw = _passphrase(passphrase)
+    if path.is_symlink() or not path.is_file():
+        raise BackupError(f"{path} is not a backup file")
+    plain = _decrypt(path, pw)
+    with tempfile.TemporaryDirectory(prefix="recall-scrub-") as tmp:
+        inside = Path(tmp) / "store"
+        inside.mkdir(mode=0o700)
+        info = _unpack(plain, inside, forgotten=[home])
+        cleaned, manifest = _archive(inside, info["backup_created"])
+        if info["removed"]:
+            _write_private(path, _seal(cleaned, pw))
+    with _locked(home):
+        entry = {"path": str(path.resolve()), "created": info["backup_created"], "ids": _ids(manifest)}
+        register(home, path.name, entry)
+    return {"path": str(path), "removed": info["removed"], "doctor_ok": info["doctor_ok"]}
 
 
 def _write_private(path: Path, blob: bytes) -> None:
@@ -115,10 +156,18 @@ def _decrypt(path: Path, pw: bytes) -> bytes:
 
 
 def restore(
-    path: Path, target: Path, *, passphrase: str | None = None, force: bool = False
+    path: Path,
+    target: Path,
+    *,
+    passphrase: str | None = None,
+    force: bool = False,
+    forgotten: Path | None = None,
 ) -> dict[str, Any]:
     """Unpack and check next to the target, then swap. Whatever is wrong with the backup or the
-    passphrase, a store that is already there is untouched until the replacement has been verified."""
+    passphrase, a store that is already there is untouched until the replacement has been verified.
+
+    What was forgotten stays forgotten: tombstones from the store being replaced, and from
+    `forgotten` (a tombstones.jsonl saved elsewhere), are applied before the swap."""
     pw = _passphrase(passphrase)
     occupied = target.exists() and any(target.iterdir())
     if occupied and not force:
@@ -127,7 +176,9 @@ def restore(
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{target.name}-restore-", dir=target.parent))
     try:
-        result = _unpack(plain, staging)
+        result = _unpack(
+            plain, staging, forgotten=[p for p in (target if occupied else None, forgotten) if p]
+        )
         if target.exists():
             retired = staging.with_name(staging.name + "-old")
             target.rename(retired)
@@ -144,7 +195,7 @@ def restore(
     return {"restored_to": str(target), **result}
 
 
-def _unpack(plain: bytes, target: Path) -> dict[str, Any]:
+def _unpack(plain: bytes, target: Path, forgotten: list[Path] | None = None) -> dict[str, Any]:
     with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
         tar.extractall(target, filter="data")
     manifest = json.loads((target / "MANIFEST.json").read_text())
@@ -155,8 +206,10 @@ def _unpack(plain: bytes, target: Path) -> dict[str, Any]:
         raise BackupError(f"restore verification failed for {bad}")
     from .store import MemoryStore  # late import: the store rebuilds the index on open
 
+    _carry_over(target, forgotten or [])
     store = MemoryStore(target)
     try:
+        removed = store.forget_buried()
         doctor = store.doctor()
         stats = store.stats()
     finally:
@@ -165,8 +218,30 @@ def _unpack(plain: bytes, target: Path) -> dict[str, Any]:
         "files_verified": len(manifest["files"]),
         "backup_created": manifest["created"],
         "active_memories": stats["active"],
+        "removed": removed,
         "doctor_ok": doctor["ok"],
     }
+
+
+def _carry_over(target: Path, sources: list[Path]) -> None:
+    """Tombstones, receipts and the key that signs them outlive a restore."""
+    for src in sources:
+        marks = src / "tombstones.jsonl" if src.is_dir() else src
+        if not marks.is_file():
+            if src.is_dir():
+                continue
+            raise BackupError(f"{src} not found")
+        have = {r["id"] for r in read_jsonl(target / "tombstones.jsonl")}
+        with open(target / "tombstones.jsonl", "a") as fh:
+            for row in read_jsonl(marks):
+                if row.get("id") and row["id"] not in have:
+                    fh.write(json.dumps(row) + "\n")
+        if not src.is_dir():
+            continue
+        if (src / ".forget-key").is_file():
+            shutil.copy2(src / ".forget-key", target / ".forget-key")
+        if (src / "receipts").is_dir():
+            shutil.copytree(src / "receipts", target / "receipts", dirs_exist_ok=True)
 
 
 def verify(path: Path, *, passphrase: str | None = None) -> dict[str, Any]:

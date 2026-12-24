@@ -12,7 +12,7 @@ import yaml
 
 MemoryType = Literal["fact", "preference", "decision", "project"]
 MEMORY_TYPES: tuple[str, ...] = ("fact", "preference", "decision", "project")
-Status = Literal["active", "superseded"]
+Status = Literal["active", "superseded", "retracted"]  # retracted: created by an undone operation
 
 _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n?(.*)\Z", re.DOTALL)
 

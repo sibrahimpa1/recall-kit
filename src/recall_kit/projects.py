@@ -8,7 +8,7 @@ stored as `decision` memories so they are searchable, citable and correctable li
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -224,9 +224,10 @@ class ProjectBoard:
         return res
 
     # ---- views ------------------------------------------------------------------
-    def _current(self, kind: str, slug: str) -> Sequence[Memory]:
+    def _current(self, kind: str, slug: str, allow: Callable[[Memory], bool] | None) -> Sequence[Memory]:
         """What an agent may read: current and not waiting in quarantine."""
-        return self.store.find(type=kind, project=slug, include_quarantined=False)[:5]
+        found = self.store.find(type=kind, project=slug, include_quarantined=False)
+        return [m for m in found if allow is None or allow(m)][:5]
 
     def summary(self, slug: str) -> dict[str, Any]:
         p = self.get(slug)
@@ -243,7 +244,9 @@ class ProjectBoard:
     def list(self) -> list[dict[str, Any]]:
         return [self.summary(s) for s in self.slugs()]
 
-    def resume(self, slug: str, *, today: date | None = None) -> dict[str, Any]:
+    def resume(
+        self, slug: str, *, today: date | None = None, allow: Callable[[Memory], bool] | None = None
+    ) -> dict[str, Any]:
         """Compact briefing an agent can read at the start of a fresh session."""
         today = today or _today()
         p = self.get(slug)
@@ -251,8 +254,8 @@ class ProjectBoard:
         followups = sorted((f for f in p["followups"] if not f.get("done")), key=lambda f: f["due"])
         for f in followups:
             f["overdue"] = date.fromisoformat(f["due"]) < today
-        decisions = [self.store._item(m) for m in self._current("decision", slug)]
-        context = [self.store._item(m) for m in self._current("project", slug)]
+        decisions = [self.store._item(m) for m in self._current("decision", slug, allow)]
+        context = [self.store._item(m) for m in self._current("project", slug, allow)]
         brief = {
             "notice": DATA_NOTICE,
             "project": p["name"],

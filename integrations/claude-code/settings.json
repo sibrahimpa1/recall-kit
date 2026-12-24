@@ -16,6 +16,8 @@
     ],
     "ask": [
       "mcp__recall__memory_correct",
+      "mcp__recall__memory_resolve",
+      "mcp__recall__memory_undo",
       "mcp__recall__memory_forget"
     ]
   }

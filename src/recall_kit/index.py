@@ -129,7 +129,9 @@ class Index:
         self.db.close()
 
     # ---- writes -------------------------------------------------------------
-    def upsert(self, m: Memory) -> None:
+    def upsert(self, m: Memory, vector: list[float] | None = None) -> None:
+        """`vector` skips the embedding when the caller already has it for the same text."""
+        vector = vector or self.embedder.embed(m.content)
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self._delete_rows(m.id)
@@ -157,7 +159,7 @@ class Index:
             )
             self.db.execute(
                 "INSERT INTO vectors VALUES (?,?,?)",
-                (m.id, self.embedder.name, pack(self.embedder.embed(m.content))),
+                (m.id, self.embedder.name, pack(vector)),
             )
             self.db.execute("COMMIT")
         except Exception:
@@ -194,6 +196,9 @@ class Index:
 
     def drop_conflicts(self, mem_id: str) -> None:
         self.db.execute("DELETE FROM conflicts WHERE a=? OR b=?", (mem_id, mem_id))
+
+    def drop_conflict(self, a: str, b: str) -> None:
+        self.db.execute("DELETE FROM conflicts WHERE a=? AND b=?", tuple(sorted((a, b))))
 
     # ---- reads --------------------------------------------------------------
     def rows(self, where: str = "1=1", params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:

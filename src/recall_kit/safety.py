@@ -98,11 +98,54 @@ def negated(text: str) -> bool:
     return bool(_NEG.search(text))
 
 
+_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+# "may" and "march" are ordinary words
+_MONTHS = tuple(
+    ["january", "february", "april", "june", "july", "august", "september", "october", "november", "december"]
+)
+_OPPOSITES = (
+    ("enabled", "disabled"),
+    ("open", "closed"),
+    ("allowed", "forbidden"),
+    ("accepts", "refuses"),
+    ("approved", "rejected"),
+    ("active", "inactive"),
+    ("included", "excluded"),
+    ("required", "optional"),
+)
+
+
+def differences(a: str, b: str) -> list[dict[str, str]]:
+    """What two texts about the same thing disagree on, as {kind, a, b}."""
+    if normalize(a) == normalize(b):
+        return []
+    out = []
+
+    def add(kind: str, left: set[str], right: set[str]) -> None:
+        if left and right and left != right:
+            one, two = sorted(left - right) or sorted(left), sorted(right - left) or sorted(right)
+            out.append({"kind": kind, "a": ", ".join(one), "b": ", ".join(two)})
+
+    add("number", numbers(a), numbers(b))
+    wa, wb = set(normalize(a).split()), set(normalize(b).split())
+    for kind, vocabulary in (("day", _DAYS), ("month", _MONTHS)):
+        # "Mondays" is the same day as "Monday"
+        found = [{v for v in vocabulary if v in w or f"{v}s" in w} for w in (wa, wb)]
+        add(kind, found[0], found[1])
+    for x, y in _OPPOSITES:
+        sides = [(x in w, y in w) for w in (wa, wb)]
+        if sides in ([(True, False), (False, True)], [(False, True), (True, False)]):
+            out.append({"kind": "opposite", "a": x if x in wa else y, "b": x if x in wb else y})
+    if negated(a) != negated(b):
+        out.append({"kind": "negation", "a": _negation(a), "b": _negation(b)})
+    return out
+
+
+def _negation(text: str) -> str:
+    m = _NEG.search(text)
+    return m.group(0) if m else "stated as true"
+
+
 def disagrees(a: str, b: str) -> bool:
     """Cheap contradiction signal for two texts already known to be about the same thing."""
-    if normalize(a) == normalize(b):
-        return False
-    na, nb = numbers(a), numbers(b)
-    if na and nb and na != nb:
-        return True
-    return negated(a) != negated(b)
+    return bool(differences(a, b))

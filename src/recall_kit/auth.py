@@ -10,7 +10,10 @@ and the line to add to RECALL_TOKENS on the server. Revoking = delete the line +
 Scopes:  read   recall, history, resume, brief, list
          write  remember, correct, project updates
          forget hard deletion
-         admin  approve quarantined memories, reindex
+         admin  undo what another client did
+
+Which memories a client sees is a separate setting, per client name: see access.py.
+Approving quarantined text is never a tool: a person does it with `rk approve` or in `rk ui`.
 """
 
 from __future__ import annotations

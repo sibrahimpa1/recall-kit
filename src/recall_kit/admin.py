@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from .models import Memory
 from .projects import ProjectBoard
 from .store import MemoryStore
 
@@ -13,12 +15,20 @@ STALE_DAYS = 14
 
 
 def daily_brief(
-    store: MemoryStore, *, today: date | None = None, stale_days: int = STALE_DAYS, horizon_days: int = 7
+    store: MemoryStore,
+    *,
+    today: date | None = None,
+    stale_days: int = STALE_DAYS,
+    horizon_days: int = 7,
+    allow: Callable[[Memory], bool] = lambda _m: True,
+    allow_project: Callable[[str], bool] = lambda _s: True,
 ) -> dict[str, Any]:
     today = today or datetime.now(UTC).date()
     board = ProjectBoard(store)
     overdue, due_soon, stale, blocked = [], [], [], []
     for slug in board.slugs():
+        if not allow_project(slug):
+            continue
         p = board.get(slug)
         for f in p["followups"]:
             if f.get("done"):
@@ -43,8 +53,9 @@ def daily_brief(
         open_blockers = [b for b in p["blockers"] if not b.get("resolved")]
         if open_blockers:
             blocked.append({"project": slug, "blockers": [b["text"] for b in open_blockers]})
-    conflicts = store.conflicts()
-    quarantined = [m.id for m in store.all() if m.quarantined]
+    mems = {m.id: m for m in store.all() if allow(m)}
+    conflicts = [c for c in store.conflicts() if c["newer"]["id"] in mems and c["older"]["id"] in mems]
+    quarantined = [m.id for m in mems.values() if m.quarantined and m.status == "active"]
     brief = {
         "date": today.isoformat(),
         "overdue_followups": sorted(overdue, key=lambda r: r["due"]),

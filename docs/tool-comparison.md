@@ -17,6 +17,7 @@ memory is enough and costs nothing extra. Build or run something like recall-kit
 | Import existing memory | n/a | n/a | n/a | pasted memory lists, markdown/Notion folders, with sources |
 | Every answer cites its memory | no | partly (project files) | partly (Q&A citations) | yes: `[mem:id]`, file, commit |
 | Project status / blockers / next steps / follow-ups | free-form | free-form | yes (databases), strong UI | yes (structured, plus `resume` and `brief`) |
+| Different agents see different parts | no | per project | page permissions | yes: per client, by project, type and tag, with masking |
 | Prompt-injection handling for stored text | vendor-side | vendor-side | n/a | quarantine on write, data envelope on read |
 | Data location / control | vendor | vendor | vendor | your laptop or VPS, encrypted backups |
 | Effort to run | none | none | low | you own a small server or a local folder |
@@ -67,4 +68,7 @@ The assistants' own subscriptions don't change. recall-kit adds a shared memory 
 - Prompt-injection screening is pattern-based. It is defence in depth together with the data envelope
   and tool scopes, not a guarantee.
 - `forget` rewrites the git history of the store, so commit ids change after a deletion.
-- Backups taken before a `forget` still contain the item until they rotate out.
+- Backups taken before a `forget` still contain the item until `rk backup scrub` or rotation. The store knows
+  the backups it made, not copies you moved elsewhere.
+- Masking finds e-mail addresses, phone numbers, amounts, links and words you list, by pattern. It is not a
+  privacy classifier.

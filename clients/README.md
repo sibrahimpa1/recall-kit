@@ -13,3 +13,7 @@ HTTPS endpoint (VPS, per-client token with its own scopes).
 Claude Desktop needs absolute paths (`which uv`). Give each client its own token so you can revoke one
 without touching the others (`rk token new --name codex-laptop --scopes read,write`).
 Only the client you use for clean-ups gets the `forget` scope.
+
+`RECALL_CLIENT` (stdio) or the token name (HTTP) says who is asking. It is recorded as the author of
+what the client saves, and `rk access set <name> ...` limits what it sees. Over HTTP that is enforced;
+a local stdio client runs as you and could read the files directly, so there it is only a filter.

@@ -39,7 +39,12 @@ Point DNS at the VPS first, open only 22/80/443 (`ufw allow 22,80,443/tcp`), and
 |---|---|
 | Morning brief | `rk brief` (cron writes it to `/var/log/recall-brief.md`) |
 | What does it know about X | `rk recall "X"` |
-| Review conflicts | `rk conflicts`, then `rk correct <old-id> "..." --source "..."` or `rk forget <id> --yes` |
+| Settle conflicts | `rk conflicts`, then `rk resolve <id> <id> --keep <id>`, `--merge "..." --source "..."` or `--both` |
+| Take something back | `rk log`, then `rk undo <op-id>` |
+| Delete for good | `rk forget <id>` shows the plan, `--yes` does it; `rk receipts <receipt>` checks it again later |
+| Limit a client | `rk access set codex --project portal --no-unfiled --hide-tag billing --mask email`, then `rk access preview codex` |
+| Why did it answer that | `rk explain "X"` (add `--client codex` for what that client gets) |
+| Tune recall | `rk check add "question" --expect <id>` or `--nothing`, `rk check run`, `rk check tune [--save]` |
 | Review quarantined memories | `rk list --status ""` → look for `quarantined: true`, then `rk approve <id>` or `rk forget <id> --yes` |
 | Calendar of follow-ups | `rk ics --out followups.ics` (import, or serve the file and subscribe) |
 | Browse everything | `rk ui --open` (read-only; on a VPS: `ssh -L 8766:127.0.0.1:8766 you@server`, then run `rk ui` there) |
@@ -92,8 +97,11 @@ Keep at least one copy off the VPS (`rclone` line in `deploy/crontab.example`). 
 passphrase, the backups cannot be read.** That is intended.
 
 **Forget vs. backups:** `forget` removes data from the live store and its git history. Backups taken
-*before* the forget still contain it until retention removes them (`--keep 14` means 14 days at most).
-If you need faster erasure, shorten retention or re-create backups after a forget.
+*before* the forget still contain it. The receipt names them. `rk backup scrub <file>` removes everything
+the store has forgotten from one of them; do the off-site copies too, the store cannot see those.
+A restore never brings forgotten memories back into the store it replaces. After losing the disk, pass
+the newest `tombstones.jsonl` you have with `--forgotten`; without it an older backup restores what
+was deleted after it was made.
 
 ## 6. Rotate credentials and revoke access
 
@@ -102,8 +110,7 @@ If you need faster erasure, shorten retention or re-create backups after a forge
 1. Remove that client's entry from `RECALL_TOKENS` in `.env`. Entries are named, e.g. `laptop:read,write:<hash>`.
 2. `docker compose -f deploy/docker-compose.yml --env-file .env up -d` (recreates the container with the new env).
 3. Check: `curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer <old>" https://memory.example.com/mcp` returns `401`.
-4. Check what that client did: `grep '"actor": "laptop"' $RECALL_HOME/audit.jsonl`. If it wrote something
-   wrong, use `rk history` / `rk forget`.
+4. Check what that client did: `rk log --limit 200`. If it wrote something wrong, `rk undo <op-id>` or `rk forget`.
 
 **Rotate all tokens:** create new ones with `rk token new`, replace `RECALL_TOKENS`, restart, then
 update each client's config.
@@ -126,8 +133,9 @@ restore from a backup taken before the incident onto a fresh VPS, and diff
 | Want | Where |
 |---|---|
 | A different embedding model (Voyage, OpenAI, a multilingual model) | implement `Embedder` in `src/recall_kit/embed.py` (`embed`, `embed_query`, plus `min_similarity`, `conflict_similarity`, `vector_weight`) and return it from `default_embedder()`. Set the thresholds from `uv run python evals/retrieval_bench.py`, not by guessing. The store re-indexes itself when the model name changes. |
+| Another masking rule | `MASKS` in `access.py`; add a case to `test_masks` |
 | New memory type | `MEMORY_TYPES` in `models.py` |
-| New MCP tool | add a `@tool` function in `server.py`, call `_guard(ctx, "<scope>")` first |
+| New MCP tool | add a `@tool` function in `server.py`, start with `_guard(ctx, "<scope>")` and use the client store it returns, never `store()` directly |
 | Stricter injection screening | `INJECTION_PATTERNS` in `safety.py`. Add the new case to `INJECTIONS` / `BENIGN` in `tests/test_failure_modes.py` |
 | Notion / calendar sync | read `rk brief --json` or `rk ics`. The store is plain files, so one-way exports are cheap |
 

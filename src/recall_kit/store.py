@@ -18,13 +18,17 @@ import os
 import re
 import secrets
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+from . import review, tuning
 from .embed import Embedder, cosine, default_embedder
+from .forgetting import Forgetter, overlap
 from .gitrepo import GitRepo
 from .index import Index
 from .models import MEMORY_TYPES, Memory, utcnow
@@ -38,8 +42,6 @@ MAX_CONTENT = 8000
 MAX_FIELD = 500
 MAX_TAGS = 20
 _ID = re.compile(r"mem_[A-Za-z0-9]{4,40}")
-RRF_K = 60
-MIN_COVERAGE = 0.4  # IDF-weighted share of the query's topic words a keyword-only hit must contain
 
 
 class StoreError(ValueError):
@@ -73,7 +75,10 @@ class MemoryStore:
             self.home.mkdir(parents=True, mode=0o700)  # memories are private to this user
         self.mem_dir.mkdir(exist_ok=True)
         self.proj_dir.mkdir(exist_ok=True)
+        self.check_dir = self.home / "checks"
         self.git = GitRepo(self.home)
+        self.forgetter = Forgetter(self)
+        self._audit_cache: tuple[int, list[dict[str, Any]]] = (-1, [])
         self._tlock = threading.RLock()
         self._depth = 0
         self._lockfile: Any = None
@@ -146,7 +151,11 @@ class MemoryStore:
         for leftover in [*self.mem_dir.glob("*.tmp"), *self.proj_dir.glob("*.tmp")]:
             leftover.unlink(missing_ok=True)
         if pending["op"] == "forget":  # deletion was asked for and confirmed: finish it
-            self._erase([i for i in pending["ids"] if _ID.fullmatch(i)])
+            ids = [i for i in pending["ids"] if _ID.fullmatch(i)]
+            victims = [m for i in ids if (m := self.load(i))]
+            self.forgetter.bury(victims)
+            self._erase(ids)
+            self.forgetter.write_receipt(victims, ids, "recovery", 0, [])
         mems = {m.id: m for m in self.all()}
         fixed: list[str] = []
         for m in mems.values():
@@ -188,8 +197,49 @@ class MemoryStore:
     def audit(self, action: str, ids: list[str], actor: str, **extra: Any) -> None:
         """Append-only audit trail. Records WHAT happened to WHICH id — never the content."""
         entry = {"ts": utcnow(), "action": action, "ids": ids, "actor": actor, **extra}
-        with open(self.home / "audit.jsonl", "a") as fh:
-            fh.write(json.dumps(entry) + "\n")
+        path = self.home / "audit.jsonl"
+        torn = path.exists() and path.stat().st_size and not path.read_bytes().endswith(b"\n")
+        with open(path, "a") as fh:
+            fh.write(("\n" if torn else "") + json.dumps(entry) + "\n")
+
+    def audit_log(self) -> list[dict[str, Any]]:
+        path = self.home / "audit.jsonl"
+        size = path.stat().st_size if path.exists() else 0
+        if self._audit_cache[0] != size:
+            rows = [e for e in review.read_jsonl(path) if isinstance(e, dict) and "action" in e]
+            self._audit_cache = (size, rows)
+        return self._audit_cache[1]
+
+    def record(
+        self,
+        action: str,
+        actor: str,
+        *,
+        before: dict[str, dict[str, Any]],
+        created: list[str],
+        **extra: Any,
+    ) -> str:
+        """An audit entry that can be undone: the states before, and the states it left behind."""
+        op = review.new_op()
+        ids = list(dict.fromkeys([*created, *before, *extra.get("pairs", [])]))
+        after = {}
+        for i in dict.fromkeys([*created, *before]):
+            m = self.get(i)
+            after[i] = {f: getattr(m, f) for f in ("status", "superseded_by", "updated", "quarantined")}
+        self.audit(action, ids, actor, op=op, before=before, created=created, after=after, **extra)
+        return op
+
+    def written_by(self) -> dict[str, str]:
+        """Which client wrote each memory, from the audit trail."""
+        out: dict[str, str] = {}
+        for e in self.audit_log():
+            for i in e.get("created") or e.get("ids", [])[:1]:
+                out.setdefault(i, e.get("actor", ""))
+        return out
+
+    @staticmethod
+    def new_id() -> str:
+        return f"mem_{secrets.token_hex(5)}"
 
     def load(self, mem_id: str) -> Memory | None:
         path = self._path(mem_id)
@@ -270,9 +320,15 @@ class MemoryStore:
             raise StoreError("confidence must be between 0 and 1")
         with self.mutate("remember"):
             chash = content_hash(content)
+            buried = None if force else self.forgetter.is_forgotten(content)
+            if buried:
+                return {
+                    "status": "rejected_forgotten",
+                    "message": f"this was deleted on request on {buried['ts'][:10]} and was not saved again",
+                }
             for row in self.index.by_hash(chash):
                 existing = self.load(row["id"])
-                if existing is None:
+                if existing is None or existing.status == "retracted":
                     continue
                 if existing.status == "active":
                     return {"status": "duplicate", "id": existing.id, "message": "already remembered"}
@@ -288,7 +344,7 @@ class MemoryStore:
             reason = screen(content, source, rationale, project, key, *(tags or []))
             now = utcnow()
             mem = Memory(
-                id=f"mem_{secrets.token_hex(5)}",
+                id=self.new_id(),
                 type=type,
                 content=content,
                 source=source,
@@ -305,9 +361,10 @@ class MemoryStore:
 
             replaced = self._holders(key) if key and not mem.quarantined else []
             superseded = [old.id for old in replaced]
+            before = {o.id: review.state(o) for o in replaced}
             self._replace(replaced, mem, now)
             conflicts = [] if mem.quarantined else self._detect_conflicts(mem, exclude=set(superseded))
-            self.audit("remember", [mem.id, *superseded], actor, quarantined=mem.quarantined)
+            op = self.record("remember", actor, before=before, created=[mem.id], quarantined=mem.quarantined)
             self.git.commit(
                 f"remember {mem.id} ({type})" + (f"; supersedes {','.join(superseded)}" if superseded else "")
             )
@@ -318,6 +375,7 @@ class MemoryStore:
                 self.index.add_conflict(mem.id, other, now)
 
         result: dict[str, Any] = {"status": "quarantined" if mem.quarantined else "created", "id": mem.id}
+        result["operation"] = op
         if superseded:
             result["superseded"] = superseded
         if conflicts:
@@ -343,7 +401,8 @@ class MemoryStore:
             self.index.drop_conflicts(old.id)
 
     def _detect_conflicts(self, mem: Memory, exclude: set[str]) -> list[str]:
-        vec = self.index.embedder.embed(mem.content)
+        vec = self.index.vector(mem.id) or self.index.embedder.embed(mem.content)
+        dismissed = {frozenset(p) for p in self._dismissed()}
         out: list[str] = []
         for row in self.index.rows("status='active' AND quarantined=0 AND type=?", (mem.type,)):
             if row["id"] in exclude or row["id"] == mem.id or (row["project"] or None) != mem.project:
@@ -351,9 +410,30 @@ class MemoryStore:
             other = self.index.vector(row["id"])
             if other is None or cosine(vec, other) < self.index.embedder.conflict_similarity:
                 continue
+            if frozenset((mem.id, row["id"])) in dismissed:
+                continue
             if disagrees(mem.content, row["content"]):
                 out.append(row["id"])
         return out
+
+    # "both are true" decisions: pairs of ids that are never flagged again
+    def _dismissed(self) -> list[list[str]]:
+        try:
+            return json.loads((self.home / "dismissed.json").read_text())
+        except (OSError, ValueError):
+            return []
+
+    def _save_dismissed(self, pairs: list[list[str]]) -> None:
+        tmp = self.home / "dismissed.tmp"
+        tmp.write_text(json.dumps(sorted(pairs)) + "\n")
+        tmp.replace(self.home / "dismissed.json")
+
+    def dismiss(self, a: str, b: str) -> None:
+        self.undismiss(a, b)
+        self._save_dismissed([*self._dismissed(), sorted((a, b))])
+
+    def undismiss(self, a: str, b: str) -> None:
+        self._save_dismissed([p for p in self._dismissed() if p != sorted((a, b))])
 
     def correct(
         self, mem_id: str, content: str, *, source: str, reason: str | None = None, actor: str = "local"
@@ -365,7 +445,7 @@ class MemoryStore:
                 raise StoreError("cannot correct a quarantined memory; approve or forget it")
             now = utcnow()
             new = Memory(
-                id=f"mem_{secrets.token_hex(5)}",
+                id=self.new_id(),
                 type=old.type,
                 content=content,
                 source=source,
@@ -384,17 +464,19 @@ class MemoryStore:
                 new.quarantined, new.quarantine_reason = True, reason_code
                 new.pending_supersedes = [old.id]
                 self._write(new)
-                self.audit("correct", [new.id], actor, quarantined=True)
+                op = self.record("correct", actor, before={}, created=[new.id], quarantined=True)
                 self.git.commit(f"quarantined correction {new.id} of {old.id}")
                 self.index.upsert(new)
                 return {
                     "status": "quarantined",
                     "id": new.id,
                     "current": old.id,
+                    "operation": op,
                     "message": f"quarantined ({reason_code}); {old.id} stays current until a person approves",
                 }
+            before = {old.id: review.state(old)}
             self._replace([old], new, now)
-            self.audit("correct", [old.id, new.id], actor)
+            op = self.record("correct", actor, before=before, created=[new.id])
             self.git.commit(f"correct {old.id} -> {new.id}")
             self.index.upsert(old)
             self.index.upsert(new)
@@ -402,21 +484,30 @@ class MemoryStore:
             "status": "corrected",
             "id": new.id,
             "supersedes": old.id,
+            "operation": op,
             "redirected_from": mem_id if mem_id != old.id else None,
         }
 
     def chain(self, mem_id: str) -> list[Memory]:
-        """Every version linked to this memory (ancestors and descendants)."""
+        """Every version linked to this memory (ancestors and descendants), including versions whose
+        operation was undone: they repeat its text, but do not tie its other parents to it."""
+        everything = {m.id: m for m in self.all()}
+        children: dict[str, list[str]] = {}
+        for m in everything.values():
+            for parent in [*m.supersedes, *m.pending_supersedes]:
+                children.setdefault(parent, []).append(m.id)
         seen: dict[str, Memory] = {}
         todo = [mem_id]
         while todo:
             cur = todo.pop()
             if cur in seen:
                 continue
-            m = self.load(cur)
-            if m is None:
+            if cur not in everything:
                 continue
-            seen[cur] = m
+            m = seen[cur] = everything[cur]
+            if m.status == "retracted" and cur != mem_id:
+                continue
+            todo.extend(children.get(cur, []))
             todo.extend([*m.supersedes, *m.pending_supersedes])
             if m.superseded_by:
                 todo.append(m.superseded_by)
@@ -429,19 +520,65 @@ class MemoryStore:
             if not victims:
                 raise StoreError(f"memory {mem_id} not found")
             ids = [m.id for m in victims]
+            mentions = self.forgetter.mentions(victims)
+            commits = {c["commit"] for i in ids for c in self.git.file_log(self.rel(i))}
             with self.mutate("forget", ids):
-                self.audit("forget", ids, actor, cascade=cascade)
+                self.forgetter.bury(victims)
                 self._erase(ids)
+                left = [m for m in mentions if m["where"] != "check"]  # its checks went with it
+                receipt = self.forgetter.write_receipt(victims, ids, actor, len(commits), left)
+                self.audit("forget", ids, actor, cascade=cascade, receipt=receipt["receipt"])
+                self.git.commit(f"receipt {receipt['receipt']}")
         return {
-            "status": "forgotten",
+            "status": "forgotten" if receipt["ok"] else "incomplete",
             "ids": ids,
-            "layers": ["markdown file", "git history", "FTS index", "vectors", "conflict table"],
-            "note": "Encrypted backups taken before now still contain it until they rotate out.",
+            "receipt": receipt["receipt"],
+            "layers": receipt["layers"],
+            "mentions": receipt["mentions"],
+            "backups": [b["name"] for b in receipt["backups"]],
         }
+
+    def forget_buried(self) -> list[str]:
+        """Erase whatever is here although it was forgotten elsewhere (a restored or old backup)."""
+        with self.lock():
+            ids = [r["id"] for r in self.forgetter.buried() if _ID.fullmatch(r["id"])]
+            ids = [i for i in ids if self._path(i).exists()]
+            if ids:
+                victims = [self.get(i) for i in ids]
+                with self.mutate("forget", ids):
+                    self._erase(ids)
+                    receipt = self.forgetter.write_receipt(victims, ids, "restore", 0, [])
+                    self.audit("forget", ids, "restore", receipt=receipt["receipt"])
+            self.git.commit("apply tombstones")
+        return ids
+
+    def forget_plan(self, mem_id: str) -> dict[str, Any]:
+        self.get(mem_id)
+        return self.forgetter.plan(mem_id)
+
+    def resolve(self, ids: list[str], action: str, **kw: Any) -> dict[str, Any]:
+        return review.resolve(self, ids, action, **kw)
+
+    def undo(self, op_id: str, *, actor: str = "local", own_only: bool = False) -> dict[str, Any]:
+        return review.undo(self, op_id, actor=actor, own_only=own_only)
+
+    def checks(self) -> list[dict[str, Any]]:
+        rows = [yaml.safe_load(p.read_text()) for p in self.check_dir.glob("chk_*.yaml")]
+        return sorted(rows, key=lambda c: (c["created"], c["query"]))
+
+    @property
+    def ranking(self) -> tuning.Ranking:
+        default = tuning.Ranking.default(self.index.embedder)
+        saved = tuning.load_tuning(self).get(self.index.embedder.name)
+        try:
+            return tuning.Ranking(**saved).checked() if saved else default
+        except (TypeError, StoreError):  # edited by hand, badly
+            return default
 
     def _erase(self, ids: list[str]) -> None:
         """Remove memories from every layer. Safe to repeat: `recover` runs it again after a crash."""
         with self.lock():
+            texts = [m.content for i in ids if (m := self.load(i))]
             # detach any surviving neighbours that point at the victims
             for m in self.all():
                 if m.id in ids:
@@ -457,11 +594,16 @@ class MemoryStore:
                 if changed:
                     self._write(m)
                     self.index.upsert(m)
-            for i in ids:
-                self._path(i).unlink(missing_ok=True)
+            # a question about a forgotten memory can give it away as well
+            asked = [c["id"] for c in self.checks() if c["expect"] in ids or overlap(texts, c["query"])]
+            gone = [*(self.rel(i) for i in ids), *(f"checks/{i}.yaml" for i in asked)]
+            for rel in gone:
+                (self.home / rel).unlink(missing_ok=True)
+            if pairs := self._dismissed():
+                self._save_dismissed([p for p in pairs if not set(p) & set(ids)])
             self.index.delete(ids)
             self.git.commit(f"forget {len(ids)} memory file(s)")
-            self.git.purge([self.rel(i) for i in ids])
+            self.git.purge(gone)
             self.index.scrub()
 
     def approve(self, mem_id: str, *, actor: str = "local") -> dict[str, Any]:
@@ -472,20 +614,22 @@ class MemoryStore:
             if not m.quarantined:
                 raise StoreError(f"{mem_id} is not quarantined")
             now = utcnow()
+            before = {m.id: review.state(m)}
             m.quarantined, m.quarantine_reason, m.updated = False, None, now
             heads = [self.head_of(i) for i in m.pending_supersedes if self.load(i)]
             replaced = {h.id: h for h in [*heads, *(self._holders(m.key) if m.key else [])]}
             replaced.pop(m.id, None)
+            before |= {h.id: review.state(h) for h in replaced.values()}
             m.pending_supersedes = []
             self._replace(list(replaced.values()), m, now)
-            self.audit("approve", [m.id, *replaced], actor)
+            op = self.record("approve", actor, before=before, created=[])
             self.git.commit(f"approve {m.id}")
             self.index.upsert(m)
             for old in replaced.values():
                 self.index.upsert(old)
             for other in self._detect_conflicts(m, exclude=set(replaced)):
                 self.index.add_conflict(m.id, other, now)
-        return {"status": "approved", "id": m.id, "superseded": sorted(replaced)}
+        return {"status": "approved", "id": m.id, "superseded": sorted(replaced), "operation": op}
 
     # ---- retrieval ----------------------------------------------------------
     def cite(self, m: Memory) -> dict[str, Any]:
@@ -496,6 +640,7 @@ class MemoryStore:
             "commit": self.git.last_commit(rel),
             "created": m.created,
             "updated": m.updated,
+            "written_by": self.written_by().get(m.id),
         }
 
     def _item(self, m: Memory, score: float | None = None, *, live: bool = True) -> dict[str, Any]:
@@ -526,31 +671,11 @@ class MemoryStore:
             item["conflicts_with"] = conflicts
         return item
 
-    @staticmethod
-    def _fuse(index: Index, query: str, mode: str) -> dict[str, float]:
-        """Reciprocal-rank fusion of BM25 and vector rankings."""
-        keyword = index.fts(query) if mode in ("hybrid", "keyword") else []
-        vector = index.vector_search(query) if mode in ("hybrid", "vector") else []
-        if mode != "keyword":  # "keyword" is the raw BM25 baseline
-            # Relevance gate: a candidate needs real evidence from at least one side, either
-            # vector similarity above the embedder's floor or most of the query's topic words.
-            # Otherwise an unanswerable question returns "the nearest thing in the store".
-            floor = index.embedder.min_similarity
-            sims = dict(vector)
-            cover = index.coverage(query) if mode == "hybrid" else {}
-
-            def relevant(mem_id: str) -> bool:
-                return sims.get(mem_id, 0.0) >= floor or cover.get(mem_id, 0.0) >= MIN_COVERAGE
-
-            keyword = [(i, sc) for i, sc in keyword if relevant(i)]
-            vector = [(i, sim) for i, sim in vector if relevant(i)]
-        fused: dict[str, float] = {}
-        for ranking, weight in ((keyword, 1.0), (vector, index.embedder.vector_weight)):
-            for rank, (mem_id, _score) in enumerate(ranking):
-                fused[mem_id] = fused.get(mem_id, 0.0) + weight / (RRF_K + rank + 1)
+    def _fuse(self, index: Index, query: str, mode: str) -> dict[str, float]:
         if not query.strip():  # empty query: everything, most recent first
-            fused = {r["id"]: 0.0 for r in index.rows()}
-        return fused
+            return {r["id"]: 0.0 for r in index.rows()}
+        # "keyword" is the raw BM25 baseline, without the relevance gate
+        return tuning.fuse(tuning.signals(index, query, mode), self.ranking, gate=mode != "keyword")
 
     def recall(
         self,
@@ -563,13 +688,15 @@ class MemoryStore:
         include_quarantined: bool = False,
         as_of: str | None = None,
         mode: str = "hybrid",
+        allow: Callable[[Memory], bool] | None = None,
     ) -> dict[str, Any]:
-        """Search current memories, or the memory as it stood at `as_of` (date or ISO timestamp)."""
+        """Search current memories, or the memory as it stood at `as_of` (date or ISO timestamp).
+        `allow` narrows the answer to what one client may see."""
         if mode not in ("hybrid", "keyword", "vector"):
             raise StoreError("mode must be hybrid, keyword or vector")
         k = max(1, min(k, 50))
         if as_of:
-            return self._recall_as_of(query, as_of, k, type, project, include_superseded, mode)
+            return self._recall_as_of(query, as_of, k, type, project, include_superseded, mode, allow)
 
         healed: list[str] = []
         best: dict[str, tuple[float, str, Memory]] = {}
@@ -591,7 +718,9 @@ class MemoryStore:
                     continue
                 via.setdefault(head.id, m.id)
                 m = head
-            if m.quarantined and not include_quarantined:
+            if (m.quarantined and not include_quarantined) or m.status == "retracted":
+                continue
+            if allow and not (allow(m) and allow(self.head_of(m.id))):
                 continue
             if type and m.type != type:
                 continue
@@ -630,6 +759,7 @@ class MemoryStore:
         project: str | None,
         include_superseded: bool,
         mode: str,
+        allow: Callable[[Memory], bool] | None = None,
     ) -> dict[str, Any]:
         """Time travel: rank the snapshot with a throwaway in-memory index.
 
@@ -649,20 +779,24 @@ class MemoryStore:
         temp = Index(":memory:", self.index.embedder)
         try:
             for m in mems:
-                temp.upsert(m)
+                temp.upsert(m, self.index.vector(m.id))  # text never changes under the same id
             ranked = sorted(self._fuse(temp, query, mode).items(), key=lambda t: t[1], reverse=True)
         finally:
             temp.close()
         results = []
         for mem_id, score in ranked:
             m = by_id[mem_id]
-            if m.quarantined or (m.status != "active" and not include_superseded):
+            if m.quarantined or m.status == "retracted":
+                continue
+            if m.status != "active" and not include_superseded:
                 continue
             if (type and m.type != type) or (project and m.project != project):
                 continue
+            current = self.load(m.id)
+            if allow and not (allow(m) and (current is None or allow(self.head_of(m.id)))):
+                continue  # what is private today is private in the past as well
             item = self._item(m, score, live=False)
             item["source"]["commit"] = commit
-            current = self.load(m.id)
             if current is None or current.status != "active":
                 item["changed_since"] = True  # superseded later: not the current truth
             results.append(item)
@@ -784,8 +918,8 @@ class MemoryStore:
             **problems,
         }
 
-    def stats(self) -> dict[str, Any]:
-        mems = self.all()
+    def stats(self, *, allow: Callable[[Memory], bool] | None = None) -> dict[str, Any]:
+        mems = [m for m in self.all() if allow is None or allow(m)]
         by_type: dict[str, int] = {}
         for m in mems:
             if m.status == "active":

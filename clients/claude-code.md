@@ -3,7 +3,7 @@
 **Local (stdio, recommended on your own machine):**
 
 ```bash
-claude mcp add recall --scope user -e RECALL_HOME=$HOME/.recall-kit -- uv run --quiet --directory /path/to/recall-kit rk serve
+claude mcp add recall --scope user -e RECALL_HOME=$HOME/.recall-kit -e RECALL_CLIENT=claude-code -- uv run --quiet --directory /path/to/recall-kit rk serve
 ```
 
 **Remote (your VPS over HTTPS, scoped token):**

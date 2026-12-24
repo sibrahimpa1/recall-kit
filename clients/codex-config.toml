@@ -4,7 +4,7 @@
 [mcp_servers.recall]
 command = "uv"
 args = ["run", "--quiet", "--directory", "/path/to/recall-kit", "rk", "serve"]
-env = { RECALL_HOME = "/Users/you/.recall-kit" }
+env = { RECALL_HOME = "/Users/you/.recall-kit", RECALL_CLIENT = "codex" }
 
 # Remote VPS over Streamable HTTP (token read from the environment, never written here)
 # [mcp_servers.recall]

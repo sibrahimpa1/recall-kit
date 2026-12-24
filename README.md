@@ -148,8 +148,7 @@ What the numbers changed in the design:
 
 ## Test matrix (real results)
 
-Run on macOS arm64 / Python 3.12, `uv run pytest`, 2026-11-10: **54 passed, 1 skipped** (the LLM eval,
-because no API key is set). CI runs the same suite on Ubuntu.
+CI runs the suite on Ubuntu.
 
 | Area | What it proves | Result |
 |---|---|---|
@@ -237,7 +236,9 @@ rk import FILE_OR_FOLDER --origin "where from" [--dry-run]       rk ui [--port 8
 | `memory_remember` | write | save a fact / preference / decision / project memory (source required; optional `key` for single-valued facts) |
 | `memory_recall` | read | hybrid search; every result has `citation`, `source.origin`, `source.file`, `source.commit`. `as_of` answers from a past date |
 | `memory_correct` | write | supersede a stale memory |
-| `memory_forget` | forget | hard delete across every layer (`confirm=true` required) |
+| `memory_resolve` | write | settle memories that disagree: keep one, merge, or mark both as true |
+| `memory_undo` | write | take back a remember, correct or resolve (own operations; `admin` for anyone's) |
+| `memory_forget` | forget | without `confirm`: the deletion plan. With it: hard delete, checked layer by layer, with a receipt |
 | `memory_history`, `memory_conflicts`, `memory_stats` | read | versions with commits, disagreeing pairs, store info |
 | `project_update`, `project_add`, `project_close`, `project_decide` | write | status, blockers, next steps, follow-ups (due dates), decisions with rationale |
 | `project_resume`, `project_list`, `daily_brief` | read | the briefing a fresh session needs |

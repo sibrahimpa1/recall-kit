@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 _ENV = {
@@ -19,7 +20,7 @@ _ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
 }
 
-GITIGNORE = "index.sqlite\nindex.sqlite-*\n.lock\n.journal\n*.tmp\n"
+GITIGNORE = "index.sqlite\nindex.sqlite-*\n.lock\n.journal\n.forget-key\nbackups.json\n*.rkb\n*.part\n*.tmp\n"
 TIMEOUT = 60  # seconds; no single read or commit should ever take this long
 REWRITE_TIMEOUT = 900
 
@@ -185,6 +186,32 @@ class GitRepo:
         shutil.rmtree(self.root / ".git" / "refs" / "original", ignore_errors=True)
         self._run("reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
         self._run("gc", "-q", "--prune=now", timeout=REWRITE_TIMEOUT)
+
+    def all_paths(self) -> set[str]:
+        """Every path in every commit on every ref."""
+        out = self._run("-c", "core.quotePath=false", "log", "--all", "--format=", "--name-only", check=False)
+        return {line for line in out.splitlines() if line}
+
+    def count(self) -> int:
+        return int(self._run("rev-list", "--all", "--count", check=False) or 0)
+
+    def remotes(self) -> list[str]:
+        """Names only: a remote URL can hold a password."""
+        return self._run("remote", check=False).splitlines()
+
+    def blobs(self) -> Iterator[tuple[str, bytes]]:
+        """Every file version in the object database, reachable or not."""
+        out = self._git(
+            "cat-file", "--batch-all-objects", "--batch", "--unordered", timeout=REWRITE_TIMEOUT
+        ).stdout
+        pos = 0
+        while pos < len(out):
+            end = out.index(b"\n", pos)
+            sha, kind, size = out[pos:end].split()
+            body = out[end + 1 : end + 1 + int(size)]
+            pos = end + 1 + int(size) + 1
+            if kind == b"blob":
+                yield sha.decode(), body
 
     def all_objects_text(self) -> str:
         """Every object in the object database, decompressed (used by tests and `doctor`)."""

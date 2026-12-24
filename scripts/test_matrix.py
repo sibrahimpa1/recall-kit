@@ -14,6 +14,10 @@ GROUPS = {
     "test_time_travel": "Time travel + supersession",
     "test_import": "Import",
     "test_dashboard": "Dashboard",
+    "test_review": "Contradictions and undo",
+    "test_forgetting": "Verified forgetting",
+    "test_access": "Client views and masking",
+    "test_tuning": "Explain and tuning",
     "test_hardening": "Security and crash safety",
     "test_semantic": "Semantic model",
 }
