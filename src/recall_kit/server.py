@@ -132,7 +132,12 @@ def memory_recall(
     results that changed later are marked changed_since=true."""
     with _lock:
         return _guard(ctx, "read").recall(
-            query, k=k, type=type, project=project, include_superseded=include_superseded, as_of=as_of
+            query,
+            k=min(k, 50),
+            type=type,
+            project=project,
+            include_superseded=include_superseded,
+            as_of=as_of,
         )
 
 

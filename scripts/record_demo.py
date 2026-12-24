@@ -63,38 +63,6 @@ def main() -> None:
         "lifecycle.svg",
         env,
     )
-    record(
-        "recall-kit: resume a project in a new session",
-        [
-            "rk demo",
-            "rk resume northwind-relaunch",
-            "rk brief --today 2026-11-15",
-        ],
-        "resume.svg",
-        env,
-    )
-    record(
-        "recall-kit: a paraphrased question, the same question as of an earlier date, and an unanswerable one",
-        [
-            'rk recall "how long does the candle company have to settle a bill?" -k 1',
-            'rk recall "how long does the candle company have to settle a bill?" -k 1 --as-of 2026-10-25',
-            'rk recall "what is the capital of Mongolia?"',
-        ],
-        "time-travel.svg",
-        env,
-    )
-    console = Console(record=True, width=120, force_terminal=True)
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-m", "continuity", "-v", "-p", "no:cacheprovider", "--color=yes"],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-    )
-    lines = [ln for ln in proc.stdout.splitlines() if "PASSED" in ln or "FAILED" in ln or " passed" in ln]
-    console.print(Text("$ ", style="bold green") + Text("uv run pytest -m continuity -v", style="bold"))
-    console.print(Text.from_ansi("\n".join(ln.replace(str(ROOT) + "/", "") for ln in lines)))
-    console.save_svg(str(OUT / "continuity-suite.svg"), title="recall-kit: continuity suite")
-    print(f"wrote {OUT / 'continuity-suite.svg'}")
 
 
 if __name__ == "__main__":

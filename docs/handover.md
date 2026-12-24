@@ -47,7 +47,7 @@ Point DNS at the VPS first, open only 22/80/443 (`ufw allow 22,80,443/tcp`), and
 | Tune recall | `rk check add "question" --expect <id>` or `--nothing`, `rk check run`, `rk check tune [--save]` |
 | Review quarantined memories | `rk list --status ""` → look for `quarantined: true`, then `rk approve <id>` or `rk forget <id> --yes` |
 | Calendar of follow-ups | `rk ics --out followups.ics` (import, or serve the file and subscribe) |
-| Browse everything | `rk ui --open` (read-only; on a VPS: `ssh -L 8766:127.0.0.1:8766 you@server`, then run `rk ui` there) |
+| Browse everything | `rk ui --open`. On a VPS: `ssh -L 8766:127.0.0.1:8766 you@server`, then run `rk ui` there, with `--read-only` if others can log in to it |
 | What did we know on a date | `rk recall "X" --as-of 2026-10-25` |
 | Import existing notes | `rk import notes.txt --origin "ChatGPT saved memories" --dry-run`, then without `--dry-run` |
 | Health check | `rk doctor` (exit 1 = drift between files, index, vectors or git) |

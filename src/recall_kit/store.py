@@ -694,7 +694,7 @@ class MemoryStore:
         `allow` narrows the answer to what one client may see."""
         if mode not in ("hybrid", "keyword", "vector"):
             raise StoreError("mode must be hybrid, keyword or vector")
-        k = max(1, min(k, 50))
+        k = max(1, min(k, 1000))
         if as_of:
             return self._recall_as_of(query, as_of, k, type, project, include_superseded, mode, allow)
 

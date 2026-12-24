@@ -606,11 +606,15 @@ def import_(
 
 
 @app.command()
-def ui(port: int = 8766, open_browser: Annotated[bool, typer.Option("--open")] = False) -> None:
-    """Read-only web dashboard on http://127.0.0.1:PORT (local only)."""
+def ui(
+    port: int = 8766,
+    open_browser: Annotated[bool, typer.Option("--open")] = False,
+    read_only: Annotated[bool, typer.Option("--read-only", help="No changes from the browser")] = False,
+) -> None:
+    """Web workspace on http://127.0.0.1:PORT (local only)."""
     from . import ui as dashboard
 
-    dashboard.run(port, open_browser=open_browser)
+    dashboard.run(port, open_browser=open_browser, read_only=read_only)
 
 
 @app.command()

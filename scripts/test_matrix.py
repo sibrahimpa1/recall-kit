@@ -1,4 +1,4 @@
-"""Turn pytest JUnit XML into the markdown test matrix used in the README and CI summary."""
+"""Turn pytest JUnit XML into the markdown test matrix for the CI summary."""
 
 from __future__ import annotations
 

@@ -180,7 +180,9 @@ def operations(store: MemoryStore, limit: int = 100) -> list[dict[str, Any]]:
     out = []
     for e in reversed(log):
         row = {k: e.get(k) for k in ("ts", "action", "ids", "actor", "op", "client", "receipt", "undoes")}
-        if e.get("op"):
+        if row["op"] and e["action"] not in UNDOABLE:
+            row["op"] = None  # project edits log what they did under the same name
+        elif row["op"]:
             blocked = "already undone" if e["op"] in undone else _blocked(store, e)
             row |= {"undoable": blocked is None, "blocked": blocked}
         out.append({k: v for k, v in row.items() if v is not None})
@@ -207,7 +209,7 @@ def undo(store: MemoryStore, op_id: str, *, actor: str = "local", own_only: bool
 
     with store.mutate("undo"):
         log = store.audit_log()
-        entry = next((e for e in log if e.get("op") == op_id), None)
+        entry = next((e for e in log if e.get("op") == op_id and e["action"] in UNDOABLE), None)
         if entry is None or (own_only and entry["actor"] != actor):
             raise StoreError(f"operation {op_id} not found")
         if any(e.get("undoes") == op_id for e in log):
