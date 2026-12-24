@@ -38,9 +38,15 @@ OWNER = "you"
 NOT_CLIENTS = {OWNER, "", "local", "cli", "import", "recovery", "restore"}
 MAX_BODY = 64_000
 CSP = (
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; "
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; font-src 'self'; img-src 'self' data:; "
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+ASSETS = {
+    **dict.fromkeys(("app.js", "graph.js", "icons.js"), "text/javascript"),
+    "style.css": "text/css",
+    "geist.woff2": "font/woff2",
+    "geist-LICENSE.txt": "text/plain",
+}
 log = logging.getLogger("recall.ui")
 
 
@@ -300,7 +306,7 @@ def create_app(store: MemoryStore | None = None, *, read_only: bool = False) -> 
 
     def asset(request: Request) -> Response:
         name = request.path_params["name"]
-        kind = {"app.js": "text/javascript", "style.css": "text/css"}.get(name)
+        kind = ASSETS.get(name)
         if kind is None:
             return Response("not found", status_code=404)
         return Response((WEB / name).read_bytes(), media_type=kind)

@@ -432,7 +432,7 @@ def test_the_page_is_self_contained_and_leaks_nothing(built) -> None:
     refs = re.findall(r'(?:src|href)="([^"#]+)"', html)
     for ref in (r for r in refs if not r.startswith(("data:", "https://github.com/"))):
         assert not ref.startswith("/") and (dist / ref).is_file()
-    everything = "\n".join(p.read_text() for p in dist.iterdir())
+    everything = "\n".join(p.read_text() for p in dist.iterdir() if p.suffix != ".woff2")
     for leak in (
         "KESTREL",
         "/Users/",
@@ -446,8 +446,20 @@ def test_the_page_is_self_contained_and_leaks_nothing(built) -> None:
     key = (built[1] / ".forget-key").read_text().strip()
     data = (dist / "data.js").read_text()
     assert key not in data and '"mac"' not in data and '"digest' not in data
-    scripts = "\n".join((dist / n).read_text() for n in ("app.js", "page.js", "engine.js"))
+    scripts = "\n".join((dist / n).read_text() for n in ("app.js", "graph.js", "page.js", "engine.js"))
     assert "innerHTML" not in scripts and "eval(" not in scripts
+
+
+def test_the_server_serves_every_file_the_page_uses(home: Path) -> None:
+    http = TestClient(create_app(MemoryStore(home)), base_url=ORIGIN)
+    used = {"app.js", "style.css"}
+    for name in ("app.js", "style.css"):
+        text = http.get(f"/web/{name}").text
+        used |= set(re.findall(r'from "\./([\w.]+)"', text)) | set(re.findall(r'url\("([^"]+)"\)', text))
+    assert used >= {"graph.js", "icons.js", "geist.woff2"}
+    for name in used:
+        assert http.get(f"/web/{name}").status_code == 200, name
+    assert http.get("/web/index.html").status_code == 404
 
 
 def test_the_server_page_is_not_the_demo(home: Path) -> None:

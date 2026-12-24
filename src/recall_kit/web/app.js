@@ -1,6 +1,9 @@
 // One hash per state: #/memory/mem_x?q=...&as=2026-10-25&by=codex
 // Stored text only ever reaches the page as text nodes.
 
+import icons from "./icons.js";
+import { map } from "./graph.js";
+
 const $ = (id) => document.getElementById(id);
 const main = $("main"), leaf = $("leaf"), book = document.querySelector(".book");
 const TOKEN = document.querySelector("meta[name=recall-token]").content;
@@ -25,6 +28,7 @@ function svg(tag, attrs, ...kids) {
   el.append(...kids);
   return el;
 }
+const icon = (name) => svg("svg", { class: "i", viewBox: "0 0 24 24", "aria-hidden": "true" }, ...icons[name].map(([tag, attrs]) => svg(tag, attrs)));
 async function api(path, body) {
   const res = await fetch(`/api/${path}`, body === undefined ? {} : {
     method: "POST",
@@ -120,7 +124,7 @@ function matched(text, words) {
 }
 
 // ---- shared pieces -----------------------------------------------------------------------
-const button = (label, onclick, kind = "") => h("button", { type: "button", class: `btn ${kind}`, onclick }, label);
+const button = (label, onclick, kind = "", pic = null) => h("button", { type: "button", class: `btn ${kind}`, onclick }, pic && icon(pic), label);
 const link = (label, onclick) => h("button", { type: "button", class: "link", onclick }, label);
 const field = (label, input) => {
   input.id = input.id || `f${Math.random().toString(36).slice(2, 8)}`;
@@ -130,10 +134,29 @@ const select = (value, options, onchange) =>
   h("select", { onchange: (e) => onchange && onchange(e.target.value) },
     options.map(([v, label]) => { const o = h("option", { value: v }, label); o.selected = v === (value || ""); return o; }));
 const tick = (label, checked, attrs = {}) =>
-  h("label", { class: "check" }, h("input", { type: "checkbox", checked, ...attrs }), label);
+  h("label", { class: "check" }, h("input", { type: "checkbox", checked, ...attrs }), h("span", {}, label));
 const under = (...bits) => h("p", { class: "under" }, bits.filter(Boolean).map((b) => h("span", {}, b)));
 const facts = (rows) => h("dl", {}, rows.filter((r) => r && r[1]).map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
-const failed = (e) => h("div", { class: "empty", role: "alert" }, h("p", {}, e.message), h("p", {}, link("Try again", () => render(true))));
+const badge = (text, kind = "", pic = null) => h("span", { class: `badge ${kind}` }, pic && icon(pic), text);
+const chip = (text, pic, level = "h2") => h(level, { class: "chip" }, h("span", { class: "coin" }, icon(pic)), text);
+const tile = (pic, kind = "") => h("span", { class: `tile ${kind}` }, icon(pic));
+const TYPE_ICONS = { fact: "file-text", preference: "star", decision: "scale", project: "folder" };
+const typeIcon = (type) => TYPE_ICONS[type] || "file-text";
+const avatar = (name) => h("span", { class: "avatar", "aria-hidden": "true" }, name === "You" ? icon("user") : name.split(/[-_ .]+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase());
+const head = (title, ...actions) => h("div", { class: "head" }, h("h1", {}, title), actions);
+const card = (title, pic, end, ...kids) => h("section", { class: "card flush" }, h("div", { class: "card-head" }, chip(title, pic), end && h("div", { class: "end" }, end)), kids);
+const nothing = (pic, ...text) => h("div", { class: "empty card" }, tile(pic), h("p", {}, text));
+const part = (title, ...kids) => h("section", {}, h("h2", {}, title), kids);
+const searchBox = (attrs) => h("div", { class: "search grow" }, icon("search"), h("input", { type: "search", ...attrs }));
+const meter = (value, kind = "") => svg("svg", { class: `meter ${kind}`, viewBox: "0 0 100 8", preserveAspectRatio: "none", "aria-hidden": "true" },
+  svg("rect", { class: "rail", width: 100, height: 8 }), svg("rect", { class: "fill", width: Math.max(0, Math.min(1, value)) * 100, height: 8 }));
+function ring(value, of, label) {
+  const round = 2 * Math.PI * 42, part = of ? value / of : 0;
+  return h("div", { class: "score" }, svg("svg", { viewBox: "0 0 100 100", "aria-hidden": "true" },
+    svg("circle", { class: "rail", cx: 50, cy: 50, r: 42 }), svg("circle", { class: "fill", cx: 50, cy: 50, r: 42, "stroke-dasharray": `${part * round} ${round}`, transform: "rotate(-90 50 50)" })),
+  h("p", {}, h("strong", { class: "num" }, String(value)), h("span", {}, label)));
+}
+const failed = (e) => h("div", { class: "empty card", role: "alert" }, tile("triangle-alert", "bad"), h("p", {}, e.message), button("Try again", () => render(true), "", "rotate-ccw"));
 const locked = () => info.read_only;
 // the fallback embedder compares words and parts of words, which is not meaning
 const closeness = () => (info.stats.embedder.startsWith("hashing") ? "Similarity" : "Meaning");
@@ -144,7 +167,7 @@ function notice(text, action) {
   const hide = () => $("notice").replaceChildren();
   $("notice").replaceChildren(h("div", {}, text,
     action && link(action.label, async () => { hide(); try { await action.run(); } catch (e) { notice(e.message); } }),
-    h("button", { type: "button", class: "link", onclick: hide, "aria-label": "Close message" }, "Close")));
+    h("button", { type: "button", class: "close", onclick: hide, "aria-label": "Close message" }, icon("x"))));
   noticeTimer = setTimeout(hide, 20000);
 }
 const undoable = (operation, then) => operation && {
@@ -162,17 +185,18 @@ function submit(buttonEl, errorEl, work) {
     try { await work(); } catch (err) { errorEl.textContent = err.message; } finally { buttonEl.disabled = false; }
   };
 }
-function form(label, fields, work, { kind = "", cancel } = {}) {
+function form(label, fields, work, { kind = "primary", cancel } = {}) {
   const ok = h("button", { class: `btn ${kind}` }, label), err = h("p", { class: "error", role: "alert" });
   return h("form", { onsubmit: submit(ok, err, work) }, fields,
-    h("div", { class: "actions" }, ok, cancel && button("Cancel", cancel, "plain")), err);
+    h("div", { class: "actions" }, ok, cancel && button("Cancel", cancel)), err);
 }
 
 function showLeaf(asked, ...kids) {
   const at = where();
   leaf.className = asked ? "leaf asked" : "leaf";
   book.classList.toggle("has-leaf", asked);
-  leaf.replaceChildren(h("a", { class: "back", href: address(at.view, null, at.q) }, "Back"), ...kids.flat(Infinity).filter(Boolean));
+  leaf.replaceChildren(h("a", { class: "back", href: address(at.view, null, at.q) }, icon("arrow-left"), "Back"),
+    h("div", { class: "card record" }, ...kids.flat(Infinity).filter(Boolean)));
   leaf.scrollTop = 0;
 }
 function mark(id) {
@@ -181,33 +205,42 @@ function mark(id) {
     on ? a.setAttribute("aria-current", "true") : a.removeAttribute("aria-current");
     a.closest(".entry, .item").classList.toggle("on", on);
   }
+  for (const n of main.querySelectorAll(".map .node")) n.classList.toggle("on", n.dataset.id === id);
+  main.querySelector(".map .node.on")?.parentNode.append(main.querySelector(".map .node.on")); // drawn last, on top
 }
 const open = (view, id, ...kids) => h("a", { class: "open", "data-id": id, href: address(view, id, where().q) }, ...kids);
 
 // ---- memory -----------------------------------------------------------------------------------
 let marks = null, scrubTimer;
+const DAY = 864e5;
 async function spine(at) {
-  if (at.view !== "memory" || !info.history.first) return $("spine").replaceChildren();
+  const box = $("spine");
+  if (!box || !info.history.first) return;
   marks = marks || await api("timeline");
-  const day = 864e5, first = Date.parse(info.history.first), last = Math.max(Date.parse(info.history.last), first + day);
-  const days = Math.round((last - first) / day);
+  const first = Date.parse(info.history.first), last = Math.max(Date.parse(info.history.last), first + DAY);
+  const days = Math.round((last - first) / DAY);
   const chosen = at.q.get("as");
-  const value = chosen ? Math.round((Date.parse(chosen) - first) / day) : days;
-  const old = $("spine").querySelector("input");
+  const value = chosen ? Math.round((Date.parse(chosen) - first) / DAY) : days;
+  const old = box.querySelector("input");
   if (old && document.activeElement === old) { // keep the handle while it is being moved
     label(value); return;
   }
-  const y = (iso) => `${(1 - (Date.parse(iso) - first) / (last - first)) * 100}%`;
-  const ticks = [];
+  const x = (iso) => ((Date.parse(iso) - first) / (last - first)) * 100;
+  const top = Math.max(1, ...marks.map((m) => (m.added || 0) + (m.changed || 0)));
+  const bars = [], months = [];
   for (let d = new Date(first); d <= last; d = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1))) {
-    const iso = d.toISOString().slice(0, 10);
-    if (Date.parse(iso) - first > 5 * day || iso === info.history.first)
-      ticks.push(svg("text", { x: 0, y: y(iso), dy: 4 }, MONTHS[d.getUTCMonth()].slice(0, 3)));
+    const iso = d.toISOString().slice(0, 10), name = h("span", {}, MONTHS[d.getUTCMonth()].slice(0, 3));
+    if (x(iso) > 94 || (iso === info.history.first && 1 - d.getUTCDate() / 31 < 0.2)) continue;
+    name.style.left = `${x(iso)}%`;
+    months.push(name);
   }
   for (const m of marks) {
-    const n = (m.added || 0) + (m.changed || 0), at = y(m.day);
-    if (n) ticks.push(svg("line", { x1: 40, x2: 40 + Math.min(12 + n * 6, 64), y1: at, y2: at, "data-day": m.day }));
-    if (m.forgotten) ticks.push(svg("circle", { cx: 46, cy: at, r: 4, "data-day": m.day }, svg("title", {}, `Forgotten on ${date(m.day)}`)));
+    const n = (m.added || 0) + (m.changed || 0);
+    const what = [m.added && `${m.added} saved`, m.changed && `${m.changed} changed`, m.forgotten && `${m.forgotten} forgotten`].filter(Boolean).join(", ");
+    const bar = h("i", { class: m.forgotten ? "gone" : "", "data-day": m.day, title: `${date(m.day)}: ${what}` });
+    bar.style.left = `${x(m.day)}%`;
+    bar.style.height = `${n ? 14 + (n / top) * 86 : 14}%`;
+    bars.push(bar);
   }
   const input = h("input", {
     type: "range", min: 0, max: days, value, "aria-label": "Show the memory as it was on",
@@ -220,48 +253,115 @@ async function spine(at) {
   });
   input.value = value;
   const out = h("output", {}), back = link("Back to now", () => { input.blur(); setParams({ as: null }); });
-  const iso = (v) => new Date(first + v * day).toISOString().slice(0, 10);
+  const iso = (v) => new Date(first + v * DAY).toISOString().slice(0, 10);
   function label(v) {
-    const now = v >= days, box = $("spine"), text = now ? "Now" : date(iso(v));
+    const now = v >= days, text = now ? "Now" : date(iso(v));
     (box.querySelector("output") || out).textContent = text;
     (box.querySelector("input") || input).setAttribute("aria-valuetext", text);
     (box.querySelector(".link") || back).hidden = now;
     for (const t of box.querySelectorAll("[data-day]")) t.classList.toggle("later", !now && t.dataset.day > iso(v));
   }
-  $("spine").replaceChildren(h("div", { class: "spine" }, out, back,
-    h("div", { class: "track" }, svg("svg", { "aria-hidden": "true" }, svg("line", { class: "axis", x1: 40, x2: 40, y1: 0, y2: "100%" }), ...ticks), input)));
+  box.replaceChildren(h("div", { class: "spine" }, h("p", {}, icon("history"), out, back),
+    h("div", { class: "track" }, h("div", { class: "days", "aria-hidden": "true" }, bars), input, h("div", { class: "months", "aria-hidden": "true" }, months))));
   label(value);
 }
 
-function memoryTools(q) {
+function spark() {
+  let sum = 0;
+  const days = (marks || []).filter((m) => m.added), from = Date.parse(info.history.first), to = Date.parse(info.history.last);
+  if (days.length < 2) return null;
+  const all = days.reduce((n, m) => n + m.added, 0);
+  let line = "M0 38";
+  for (const m of days) {
+    const x = ((Date.parse(m.day) - from) / (to - from)) * 120;
+    line += `L${x} ${38 - (sum / all) * 32}`;
+    sum += m.added;
+    line += `L${x} ${38 - (sum / all) * 32}`;
+  }
+  line += "L120 6";
+  return svg("svg", { class: "spark", viewBox: "0 0 120 40", preserveAspectRatio: "none", "aria-hidden": "true" },
+    svg("path", { class: "area", d: `${line}V40H0Z` }), svg("path", { class: "line", d: line, "vector-effect": "non-scaling-stroke" }));
+}
+async function figures() {
+  marks = marks || await api("timeline");
+  const waiting = info.waiting;
+  return [
+    h("div", { class: "card kpi" }, h("p", { class: "label" }, h("span", { class: "dot" }), "Memories"),
+      h("div", { class: "row" }, h("strong", { class: "value" }, String(info.stats.active - info.stats.quarantined)), spark())),
+    h("a", { class: "card kpi", href: address("agents") }, h("p", { class: "label" }, h("span", { class: "dot two" }), "Agents"),
+      h("div", { class: "row" }, h("strong", { class: "value" }, String(info.clients.length)), h("span", { class: "stack" }, info.clients.slice(0, 4).map(avatar)))),
+    h("a", { class: "card kpi hero", href: address(waiting ? "review" : "recall") }, h("p", { class: "label" }, waiting ? "Need your decision" : "Nothing to decide"),
+      h("div", { class: "row" }, h("strong", { class: "value" }, String(waiting)), h("span", { class: "btn sm" }, waiting ? "Review" : "Test recall", icon("arrow-right")))),
+  ];
+}
+
+function memorySearch(q) {
   let typing;
-  const search = h("input", { type: "search", value: q.get("q") || "", placeholder: "Search or ask", "aria-label": "Search memory",
+  return searchBox({ value: q.get("q") || "", placeholder: "Search or ask", "aria-label": "Search memory",
     oninput: (e) => { clearTimeout(typing); typing = setTimeout(() => setParams({ q: e.target.value.trim() }), 250); } });
+}
+function memoryTools(q) {
   const pick = (label, key, options) => field(label, select(q.get(key), options, (v) => setParams({ [key]: v })));
-  return h("div", { class: "tools" }, h("div", { class: "grow" }, search),
+  return h("div", { class: "card tools" },
     pick("Project", "project", [["", "All"], ...info.projects.map((p) => [p.slug, p.name])]),
     pick("Type", "type", [["", "All"], ...info.types.map((t) => [t, sentence(t)])]),
     pick("Seen by", "by", [["", "You"], ...info.clients.map((c) => [c, c])]),
     tick("Include replaced", q.get("all") === "1", { onchange: (e) => setParams({ all: e.target.checked ? "1" : null }) }));
 }
+// the map keeps every memory in place and fades what the search did not find
+async function memoryMap(at, found) {
+  let all = found;
+  if (at.q.get("q")) {
+    const wide = new URLSearchParams(at.q);
+    wide.delete("q");
+    all = (await api(`memories${memoryQuery(wide)}`)).items;
+    const known = new Set(all.map((m) => m.id));
+    all = [...all, ...found.filter((m) => !known.has(m.id))];
+  }
+  all = all.toSorted((a, b) => (a.source.created < b.source.created ? 1 : -1));
+  const hit = new Set(found.map((m) => m.id));
+  const { box, shown } = map(all, {
+    names: (p) => (p ? projectName(p) : "No project"),
+    href: (id) => address("memory", id, at.q),
+    faded: (m) => !hit.has(m.id),
+    icon: (m) => icon(typeIcon(m.type)),
+    kind: (m) => (m.status !== "active" ? "old" : m.conflicts_with ? "bad" : m.quarantined ? "held" : ""),
+    tip: (m) => h("div", {}, h("p", {}, m.content), h("small", {}, `${date(m.source.created)}${m.source.written_by ? `, ${byName(m.source.written_by)}` : ""}`)),
+    drawn: () => mark(where().id || shown_first()),
+  });
+  const types = info.types.filter((t) => all.some((m) => m.type === t));
+  return { box, legend: [shown < all.length && h("span", {}, `Newest ${shown} of ${all.length}`),
+    ...types.map((t) => h("span", {}, icon(typeIcon(t)), sentence(t))), all.some((m) => m.conflicts_with) && h("span", { class: "clash" }, "Contradicted")].filter(Boolean) };
+}
+const shown_first = () => shown.first;
 const memoryQuery = (q) => address("", null, {
   q: q.get("q"), project: q.get("project"), type: q.get("type"), client: q.get("by"), as_of: q.get("as"), status: q.get("all") ? "all" : "active",
 }).replace("#/", "");
 
+const statusBadge = (status) => badge(sentence(status), { blocked: "bad", active: "good", done: "accent" }[status] || "");
+
 const VIEWS = {
   memory: {
-    title: "Memory",
+    title: "Memory", icon: "brain",
     shell: (at) => [
-      h("div", { class: "head" }, h("h1", {}, "Memory"), !locked() && button("Add memory", () => go("memory", "new", where().q))),
+      head("Memory", memorySearch(at.q), !locked() && button("Add memory", () => go("memory", "new", where().q), "primary", "plus")),
+      h("div", { class: "kpis" }),
       memoryTools(at.q),
+      h("section", { class: "card flush", id: "atlas" }, h("div", { class: "card-head" }, chip("Map", "waypoints"), h("div", { class: "end legend" })), h("div", { id: "map" }), h("div", { id: "spine" })),
     ],
     async list(at) {
-      const data = await api(`memories${memoryQuery(at.q)}`);
+      const [data, tops] = await Promise.all([api(`memories${memoryQuery(at.q)}`), figures()]);
+      if (at.late()) return { first: null, body: [] };
+      main.querySelector(".kpis").replaceChildren(...tops);
       const items = data.items;
       if (!at.q.get("q")) items.sort((a, b) => (a.source.created < b.source.created ? 1 : -1));
+      const { box, legend } = items.length ? await memoryMap(at, items) : { box: "", legend: [] };
+      if (at.late()) return { first: null, body: [] };
+      $("map").replaceChildren(box);
+      main.querySelector(".legend").replaceChildren(...legend);
       if (!items.length) {
         const empty = !info.stats.total && !at.q.size;
-        return { first: null, body: h("p", { class: "empty" }, empty ? "Nothing saved yet." : "Nothing found.") };
+        return { first: null, body: [nothing(empty ? "brain" : "search", empty ? "Nothing saved yet." : "Nothing found.")] };
       }
       const out = [];
       let month = null;
@@ -269,36 +369,35 @@ const VIEWS = {
         const when = m.source.created, label = `${MONTHS[+when.slice(5, 7) - 1]} ${when.slice(0, 4)}`;
         if (!at.q.get("q") && label !== month) out.push(h("li", { class: "month" }, (month = label)));
         const old = m.status !== "active";
-        out.push(h("li", { class: `entry${old ? " old" : ""}` },
-          h("span", { class: "day num" }, at.q.get("q") ? date(when).slice(0, -5) : +when.slice(8, 10)),
+        out.push(h("li", { class: `entry${old ? " old" : ""}` }, tile(typeIcon(m.type), m.conflicts_with ? "bad" : m.quarantined ? "warn" : ""),
           open("memory", m.id, h("p", { class: "say" }, m.content), under(
-            m.project ? projectName(m.project) : null, m.source.written_by && byName(m.source.written_by),
-            m.changed_since && "Replaced later", old && "Replaced", m.conflicts_with && h("strong", {}, "Contradicted"),
-            m.quarantined && "Held back", m.matched_earlier_version && "Found through an older version", m.masked && `Masked: ${maskNames(m.masked)}`))));
+            h("span", { class: "num" }, date(when).slice(0, -5)), m.project ? projectName(m.project) : null, m.source.written_by && byName(m.source.written_by),
+            m.matched_earlier_version && "Found through an older version", m.masked && `Masked: ${maskNames(m.masked)}`)),
+          h("span", { class: "badges" }, m.changed_since && badge("Replaced later"), old && badge("Replaced"), m.conflicts_with && badge("Contradicted", "bad"), m.quarantined && badge("Held back", "warn"))));
       }
-      return { first: items[0].id, body: h("ol", {}, out) };
+      return { first: items[0].id, body: card("Memories", "brain", badge(String(items.length), "accent"), h("ol", { class: "rows" }, out)) };
     },
     leaf: (at, id, asked) => (id === "new" ? newMemory(asked) : memoryLeaf(at, id, asked)),
   },
 
   review: {
-    title: "Review",
-    shell: () => [h("div", { class: "head" }, h("h1", {}, "Review"))],
+    title: "Review", icon: "inbox",
+    shell: () => [head("Review")],
     async list() {
       const r = (this.data = await api("review"));
-      if (!r.groups.length && !r.quarantined.length) return { first: null, body: h("p", { class: "empty" }, "Nothing to decide.") };
+      if (!r.groups.length && !r.quarantined.length) return { first: null, body: nothing("check", "Nothing to decide.") };
       const groups = r.groups.map((g) => {
         const newest = g.memories[0], oldest = g.memories[g.memories.length - 1];
         return h("li", { class: "item" }, open("review", g.ids[0], h("div", { class: "versus" }, g.memories.map((m) =>
           h("p", { class: "say" }, against(m.content, (m === newest ? oldest : newest).content)))),
-          under(newest.project ? projectName(newest.project) : null, `Found ${date(g.detected)}`)));
+          under(newest.project ? projectName(newest.project) : null, `Found ${date(g.detected)}`)), badge(g.suggested ? "Suggestion ready" : "Your call", g.suggested ? "accent" : "warn"));
       });
-      const held = r.quarantined.map((m) => h("li", { class: "item" }, open("review", m.id, h("p", { class: "say" }, m.content),
-        under(reason(m.quarantine_reason), m.source.written_by && byName(m.source.written_by), date(m.source.created)))));
+      const held = r.quarantined.map((m) => h("li", { class: "item" }, tile("lock", "warn"), open("review", m.id, h("p", { class: "say" }, m.content),
+        under(m.source.written_by && byName(m.source.written_by), date(m.source.created))), badge(reason(m.quarantine_reason), "warn")));
       return {
         first: r.groups.length ? r.groups[0].ids[0] : r.quarantined[0].id,
-        body: [groups.length && h("section", { class: "group" }, h("h2", {}, "Contradictions"), h("ul", {}, groups)),
-          held.length && h("section", { class: "group" }, h("h2", {}, "Held back"), h("ul", {}, held))].filter(Boolean),
+        body: [groups.length && card("Contradictions", "scale", badge(String(groups.length), "accent"), h("ul", { class: "rows" }, groups)),
+          held.length && card("Held back", "lock", badge(String(held.length), "accent"), h("ul", { class: "rows" }, held))].filter(Boolean),
       };
     },
     leaf(at, id, asked) {
@@ -311,47 +410,50 @@ const VIEWS = {
   },
 
   projects: {
-    title: "Projects",
-    shell: () => [h("div", { class: "head" }, h("h1", {}, "Projects"))],
+    title: "Projects", icon: "folder-kanban",
+    shell: () => [head("Projects")],
     async list() {
       this.data = await api("projects");
-      if (!this.data.length) return { first: null, body: h("p", { class: "empty" }, "No projects yet.") };
+      if (!this.data.length) return { first: null, body: nothing("folder-kanban", "No projects yet.") };
       return {
         first: this.data[0].slug,
-        body: h("ul", {}, this.data.map((p) => {
-          const next = p.followups[0];
-          return h("li", { class: "item" }, open("projects", p.slug, h("p", { class: "say" }, p.project), under(
-            sentence(p.status), p.open_blockers.length ? h("strong", {}, plural(p.open_blockers.length, "blocker")) : null,
-            next && `${next.overdue ? "Overdue since" : "Due"} ${date(next.due || next.added)}`, `Updated ${date(p.last_update)}`)));
+        body: h("ul", { class: "cards" }, this.data.map((p) => {
+          const next = p.followups[0], stat = (n, label, bad) => h("span", { class: bad && n ? "bad" : "" }, h("strong", { class: "num" }, String(n)), label);
+          return h("li", { class: "item card" }, h("div", { class: "top" }, tile("folder-kanban"), statusBadge(p.status)),
+            open("projects", p.slug, h("p", { class: "say" }, p.project), h("p", { class: "quiet small" }, `Updated ${date(p.last_update)}`)),
+            h("div", { class: "stats" }, stat(p.open_blockers.length, "Blockers", true), stat(p.next_steps.length, "Next steps"), stat(p.followups.length, "Follow-ups")),
+            next && h("p", { class: "due" }, icon("clock"), h("span", {}, next.text), badge(`${next.overdue ? "Overdue since" : "Due"} ${date(next.due || next.added).slice(0, -5)}`, next.overdue ? "bad" : "")));
         })),
       };
     },
     leaf(at, id, asked) {
       const p = this.data.find((x) => x.slug === id);
       if (!p) return showLeaf(asked, h("p", { class: "big" }, "No such project."));
-      const part = (title, rows) => rows.length ? h("section", {}, h("h2", {}, title), h("ul", { class: "lines" }, rows)) : null;
+      const list = (title, rows) => rows.length ? part(title, h("ul", { class: "lines" }, rows)) : null;
       const mem = (m) => h("li", {}, h("a", { href: address("memory", m.id) }, m.content), m.rationale && h("p", { class: "quiet small" }, m.rationale));
-      showLeaf(asked, h("h2", { class: "big" }, p.project), h("p", {}, p.summary),
-        facts([["Status", sentence(p.status)], ["Updated", date(p.last_update)],
+      showLeaf(asked, h("div", { class: "top" }, tile("folder-kanban"), statusBadge(p.status)), h("h2", { class: "big" }, p.project), h("p", { class: "quiet" }, p.summary),
+        facts([["Updated", date(p.last_update)],
           p.last_status_note && ["Last note", `${sentence(p.last_status_note.note)} (${date(p.last_status_note.at)})`]]),
-        part("Blockers", p.open_blockers.map((b) => h("li", {}, b.text, h("p", { class: "quiet small" }, `Since ${date(b.added)}`)))),
-        part("Next steps", p.next_steps.map((s) => h("li", {}, s.text))),
-        part("Follow-ups", p.followups.map((f) => h("li", {}, f.text, f.due && h("p", { class: f.overdue ? "bad small" : "quiet small" }, `${f.overdue ? "Overdue since" : "Due"} ${date(f.due)}`)))),
-        part("Decisions", p.recent_decisions.map(mem)), part("Background", p.context.map(mem)));
+        list("Blockers", p.open_blockers.map((b) => h("li", {}, b.text, h("p", { class: "quiet small" }, `Since ${date(b.added)}`)))),
+        list("Next steps", p.next_steps.map((s) => h("li", {}, s.text))),
+        list("Follow-ups", p.followups.map((f) => h("li", {}, f.text, f.due && h("p", {}, badge(`${f.overdue ? "Overdue since" : "Due"} ${date(f.due)}`, f.overdue ? "bad" : ""))))),
+        list("Decisions", p.recent_decisions.map(mem)), list("Background", p.context.map(mem)));
     },
   },
 
   agents: {
-    title: "Agents",
-    shell: () => [h("div", { class: "head" }, h("h1", {}, "Agents"))],
+    title: "Agents", icon: "bot",
+    shell: () => [head("Agents")],
     async list() {
       this.data = await api("access");
-      if (!this.data.clients.length) return { first: null, body: h("p", { class: "empty" }, "No agent has saved anything yet.") };
+      if (!this.data.clients.length) return { first: null, body: nothing("bot", "No agent has saved anything yet.") };
       return {
         first: (this.data.clients.find((c) => c.limited) || this.data.clients[0]).client,
-        body: h("ul", {}, this.data.clients.map((c) => h("li", { class: "item" }, open("agents", c.client, h("p", { class: "say" }, c.client),
-          under(c.sees === c.of ? "Sees everything" : `Sees ${c.sees} of ${c.of}`, (c.mask.length || c.terms.length) && `Masks ${maskNames([...c.mask, ...(c.terms.length ? ["hidden"] : [])])}`,
-            `Saved ${c.wrote}`))))),
+        body: h("ul", { class: "cards" }, this.data.clients.map((c) => h("li", { class: "item card" },
+          h("div", { class: "top" }, avatar(c.client), c.limited ? badge("Limited", "accent", "lock") : badge("Full access")),
+          open("agents", c.client, h("p", { class: "say" }, c.client), h("p", { class: "quiet small" }, c.sees === c.of ? "Sees everything" : `Sees ${c.sees} of ${c.of}`)),
+          meter(c.of ? c.sees / c.of : 0),
+          h("p", { class: "badges" }, badge(`Saved ${c.wrote}`), (c.mask.length || c.terms.length) > 0 && badge(`Masks ${maskNames([...c.mask, ...(c.terms.length ? ["hidden"] : [])])}`))))),
       };
     },
     leaf(at, id, asked) {
@@ -361,15 +463,15 @@ const VIEWS = {
   },
 
   recall: {
-    title: "Recall",
+    title: "Recall", icon: "target",
     shell(at) {
-      const ask = h("input", { type: "search", value: at.q.get("q") || "", placeholder: "Ask what an agent would ask", "aria-label": "Question" });
+      const box = searchBox({ value: at.q.get("q") || "", placeholder: "Ask what an agent would ask", "aria-label": "Question" }), ask = box.lastChild;
       return [
-        h("div", { class: "head" }, h("h1", {}, "Recall")),
-        h("form", { class: "tools", onsubmit: (e) => { e.preventDefault(); setParams({ q: ask.value.trim() }); } },
-          h("div", { class: "grow" }, ask),
+        head("Recall"),
+        h("form", { class: "card tools", onsubmit: (e) => { e.preventDefault(); setParams({ q: ask.value.trim() }); } },
+          box,
           field("Asked by", select(at.q.get("by"), [["", "You"], ...info.clients.map((c) => [c, c])], (v) => setParams({ by: v, q: ask.value.trim() }))),
-          h("button", { class: "btn" }, "Ask")),
+          h("button", { class: "btn primary" }, icon("sparkles"), "Ask")),
       ];
     },
     async list(at) {
@@ -377,8 +479,8 @@ const VIEWS = {
       if (!q) {
         const { checks } = await api("checks");
         const some = checks.slice(0, 6);
-        return { first: "checks", body: some.length ? h("section", { class: "group" }, h("h2", {}, "Saved questions"), h("ul", {}, some.map((c) =>
-          h("li", { class: "item" }, h("a", { class: "open", href: address("recall", null, { q: c.query, by: at.q.get("by") }) }, h("p", { class: "say" }, c.query)))))) : h("p") };
+        return { first: "checks", body: some.length ? card("Saved questions", "list-checks", null, h("ul", { class: "rows" }, some.map((c) =>
+          h("li", { class: "item tight" }, tile("search"), h("a", { class: "open", href: address("recall", null, { q: c.query, by: at.q.get("by") }) }, h("p", { class: "say" }, c.query)), badge(c.ok ? "Right" : "Wrong", c.ok ? "good" : "bad"))))) : nothing("sparkles", "Ask something.") };
       }
       const r = await api(`explain${address("", null, { q, client: at.q.get("by") }).replace("#/", "")}`);
       const kept = r.candidates.filter((c) => c.outcome === "returned"), left = r.candidates.filter((c) => c.outcome !== "returned").slice(0, 8);
@@ -391,33 +493,31 @@ const VIEWS = {
         } catch (e) { notice(e.message); }
       };
       const bar = (name, value, limit, on) => [h("span", {}, name),
-        svg("svg", { viewBox: "0 0 100 10", preserveAspectRatio: "none", "aria-hidden": "true" }, svg("rect", { class: "rail", y: 3, width: 100, height: 4 }),
-          svg("rect", { class: on ? "fill" : "short", y: 3, width: Math.max(0, Math.min(1, value)) * 100, height: 4 }), svg("line", { class: "notch", x1: limit * 100, x2: limit * 100, y1: 0, y2: 10, "vector-effect": "non-scaling-stroke" })),
+        svg("svg", { viewBox: "0 0 100 10", preserveAspectRatio: "none", "aria-hidden": "true" }, svg("rect", { class: "rail", y: 2, width: 100, height: 6 }),
+          svg("rect", { class: on ? "fill" : "short", y: 2, width: Math.max(0, Math.min(1, value)) * 100, height: 6 }), svg("line", { class: "notch", x1: limit * 100, x2: limit * 100, y1: 0, y2: 10, "vector-effect": "non-scaling-stroke" })),
         h("span", { class: "num" }, `${value.toFixed(2)}${on ? "" : `, needs ${limit.toFixed(2)}`}`)];
-      const row = (c) => h("li", { class: `item${c.outcome === "replaced" ? " old" : ""}` },
+      const row = (c) => h("li", { class: `item result${c.outcome === "replaced" ? " old" : ""}` },
         open("memory", c.id, h("p", { class: "say" }, matched(c.content, c.words))),
-        h("div", { class: "bars" }, bar(closeness(), c.similarity, r.ranking.min_similarity, c.by_meaning), bar("Words", c.coverage, r.ranking.min_coverage, c.by_words)),
-        c.outcome === "returned"
-          ? h("p", { class: "under after" }, !locked() && link("Mark as right", save(c.id)))
-          : under(c.outcome === "replaced" ? (c.led_to ? "Replaced, led to the current version" : "Replaced") : why[c.outcome]));
+        c.outcome !== "returned" ? badge(c.outcome === "replaced" ? (c.led_to ? "Replaced, led to the current version" : "Replaced") : why[c.outcome]) : !locked() && link("Mark as right", save(c.id)),
+        h("div", { class: "bars" }, bar(closeness(), c.similarity, r.ranking.min_similarity, c.by_meaning), bar("Words", c.coverage, r.ranking.min_coverage, c.by_words)));
       for (const a of [kept, left]) a.forEach((c) => { c.el = row(c); });
       return {
         first: "checks",
-        body: [h("section", { class: "group" }, h("h2", {}, "Returned"),
-          kept.length ? h("ol", {}, kept.map((c) => c.el)) : h("p", { class: "empty" }, "Nothing.", " ", !locked() && link("Mark as right", save(null)))),
-          left.length && h("section", { class: "group" }, h("h2", {}, "Left out"), h("ul", {}, left.map((c) => c.el)))].filter(Boolean),
+        body: [card("Returned", "check", badge(String(kept.length), "accent"),
+          kept.length ? h("ol", { class: "rows" }, kept.map((c) => c.el)) : h("p", { class: "none" }, "Nothing.", " ", !locked() && link("Mark as right", save(null)))),
+          left.length && card("Left out", "x", badge(String(left.length)), h("ul", { class: "rows" }, left.map((c) => c.el)))].filter(Boolean),
       };
     },
     leaf: (at, id, asked) => checksLeaf(at, asked),
   },
 
   records: {
-    title: "Records",
+    title: "Records", icon: "archive",
     shell(at) {
       const here = at.id && !(at.id in RECORDS) ? "receipts" : at.id || "activity";
-      return [h("div", { class: "head" }, h("h1", {}, "Records")),
-        h("nav", { class: "sub", "aria-label": "Records" }, Object.keys(RECORDS).map((k) =>
-          h("a", { href: address("records", k), "aria-current": k === here && "page" }, sentence(k))))];
+      return [head("Records",
+        h("nav", { class: "seg", "aria-label": "Records" }, Object.keys(RECORDS).map((k) =>
+          h("a", { href: address("records", k), "aria-current": k === here && "page" }, sentence(k)))))];
     },
     list: (at) => RECORDS[at.id && !(at.id in RECORDS) ? "receipts" : at.id || "activity"](),
     leaf: (at, id, asked) => (id && id.startsWith("fr_") ? receiptLeaf(at, id, asked) : null),
@@ -433,22 +533,23 @@ async function memoryLeaf(at, id, asked) {
   const s = v.source, current = m.current === v.id;
   const mine = !by && !locked();
   const slot = h("div", {});
-  const seen = (m.seen_by || []).map((c) => h("li", {}, h("a", { href: address("agents", c.client) }, c.client),
-    c.withheld ? h("span", { class: "withheld" }, ` cannot see it (${c.withheld})`) : c.masked.length ? ` with ${maskNames(c.masked)} masked` : ""));
+  const seen = (m.seen_by || []).map((c) => h("li", { class: "who" }, avatar(c.client), h("a", { href: address("agents", c.client) }, c.client),
+    c.withheld ? badge(`Hidden: ${c.withheld}`) : c.masked.length ? badge(`Masked: ${maskNames(c.masked)}`, "warn") : badge("Sees it", "good")));
   const actions = () => slot.replaceChildren(...(mine ? [h("div", { class: "actions" },
-    current && button("Correct", () => slot.replaceChildren(correctForm(v, actions))),
-    button("Forget", () => forgetPlan(slot, v, actions), "plain"))] : []));
-  showLeaf(asked, h("p", { class: "big" }, v.content),
-    !current && h("p", { class: "bad" }, v.quarantined ? "Held back" : v.status === "retracted" ? "Undone" : "No longer current"),
+    current && button("Correct", () => slot.replaceChildren(correctForm(v, actions)), "primary", "pencil"),
+    button("Forget", () => forgetPlan(slot, v, actions), "", "eraser"))] : []));
+  showLeaf(asked, h("div", { class: "top" }, tile(typeIcon(v.type)), h("span", { class: "badges" }, badge(sentence(v.type), "accent"),
+    v.quarantined ? badge("Held back", "warn") : !current && badge(v.status === "retracted" ? "Undone" : "No longer current"),
+    v.conflicts_with && !by && h("a", { class: "badge bad", href: address("review", v.id) }, "Contradicted", icon("arrow-right")))),
+    h("p", { class: "big" }, v.content),
     v.rationale && h("p", { class: "quiet" }, v.rationale),
     slot,
     facts([["Source", s.origin], ["Saved by", s.written_by && byName(s.written_by)], ["Saved", time(s.created)],
       ["Project", v.project && h("a", { href: address("projects", v.project) }, projectName(v.project))],
-      ["Type", sentence(v.type)], ["Tags", v.tags.join(", ")], ["Confidence", String(v.confidence)],
+      ["Tags", v.tags.join(", ")], ["Confidence", String(v.confidence)],
       ["File", s.file && h("code", {}, s.file)], ["Commit", s.commit && h("code", { title: s.commit }, s.commit.slice(0, 10))]]),
-    v.conflicts_with && !by && h("section", {}, h("p", {}, h("a", { href: address("review", v.id) }, "Contradicted by another memory"))),
-    m.versions.length > 1 && h("section", {}, h("h2", {}, "Versions"), lineage(m)),
-    seen.length > 0 && h("section", {}, h("h2", {}, "Seen by"), h("ul", { class: "lines" }, seen)));
+    m.versions.length > 1 && part("Versions", lineage(m)),
+    seen.length > 0 && part("Seen by", h("ul", { class: "lines" }, seen)));
   actions();
 }
 function lineage(m) {
@@ -484,7 +585,7 @@ async function saved(r, done, back) {
 function newMemory(asked) {
   const text = h("textarea", { required: true }), source = h("input", { type: "text", required: true, placeholder: "Call, 12 December" });
   const type = select("fact", info.types.map((t) => [t, sentence(t)])), project = select("", [["", "None"], ...info.projects.map((p) => [p.slug, p.name])]);
-  showLeaf(asked, h("h2", {}, "Add memory"), form("Save", [field("Text", text), field("Source", source), field("Type", type), field("Project", project)],
+  showLeaf(asked, h("div", { class: "top" }, chip("Add memory", "plus")), form("Save", [field("Text", text), field("Source", source), field("Type", type), field("Project", project)],
     async () => saved(await api("remember", { content: text.value, source: source.value, type: type.value, project: project.value || null }), "Saved", address("memory"))));
   text.focus();
 }
@@ -499,13 +600,13 @@ async function forgetPlan(slot, v, cancel) {
     await refresh();
     notice(r.status === "forgotten" ? "Forgotten" : "Something is left. See the receipt");
   }));
-  slot.replaceChildren(h("section", {}, h("h2", {}, "Forget"),
+  slot.replaceChildren(h("section", { class: "well danger" }, h("h2", {}, "Forget"),
     h("ul", { class: "lines" }, p.versions.map((x) => h("li", { class: "say" }, x.content))),
-    h("p", { class: "small" }, p.demo ? "Erased from the copy in this browser. Reset brings the sample data back." : `${plural(p.commits, "commit")} will be rewritten. This cannot be undone.`),
+    h("p", { class: "small quiet" }, p.demo ? "Erased from the copy in this browser. Reset brings the sample data back." : `${plural(p.commits, "commit")} will be rewritten. This cannot be undone.`),
     p.mentions.length > 0 && h("section", {}, h("h2", {}, "Stays, but mentions it"), h("ul", { class: "lines" }, p.mentions.map((m) =>
       h("li", {}, m.where === "memory" ? h("a", { href: address("memory", m.ref) }, m.text) : `${sentence(m.where)}: ${m.text}`)))),
     p.backups.length > 0 && h("section", {}, h("h2", {}, "Still in backups"), h("ul", { class: "lines" }, p.backups.map((b) => h("li", {}, h("code", {}, b.name), b.sample && " (sample)")))),
-    h("div", { class: "actions" }, yes, button("Cancel", cancel, "plain")), err));
+    h("div", { class: "actions" }, yes, button("Cancel", cancel)), err));
 }
 
 function settleLeaf(g, asked) {
@@ -517,7 +618,7 @@ function settleLeaf(g, asked) {
   const f = form("Settle", [
     g.memories.map((m, i) => radio(m.id, h("span", { class: "say" }, against(m.content, g.memories[i ? 0 : g.memories.length - 1].content)),
       h("span", { class: "quiet small" }, h("br"), `${m.source.origin}${m.source.written_by ? `, saved by ${byName(m.source.written_by)}` : ""}`,
-        m.id === g.suggested && [h("br"), `Suggested: ${g.because.toLowerCase()}`]))),
+        m.id === g.suggested && [h("br"), badge(`Suggested: ${g.because.toLowerCase()}`, "accent")]))),
     radio("both", "Both are true"), radio("merge", "Write a new one"), extra,
   ], async () => {
     const pick = chosen();
@@ -531,21 +632,21 @@ function settleLeaf(g, asked) {
     notice("Settled", undoable(r.operation, address("review", g.ids[0])));
   });
   f.addEventListener("change", () => { extra.hidden = chosen() !== "merge"; });
-  showLeaf(asked, h("h2", {}, "Which is right?"), locked() ? [...f.querySelectorAll(".pick .say")] : f,
+  showLeaf(asked, h("div", { class: "top" }, chip("Which is right?", "scale")), locked() ? [...f.querySelectorAll(".pick .say")] : f,
     !g.suggested && h("p", { class: "quiet small" }, `${g.because}.`));
 }
 
 function heldLeaf(m, asked) {
   const err = h("p", { class: "error", role: "alert" }), slot = h("div", {});
-  const ok = button("Approve", null, "plain");
+  const ok = button("Approve", null, "", "check");
   ok.addEventListener("click", submit(ok, err, async () => {
     const r = await api("approve", { id: m.id });
     history.replaceState(null, "", address("review"));
     await refresh();
     notice("Approved", undoable(r.operation, address("review", m.id)));
   }));
-  const actions = () => slot.replaceChildren(h("div", { class: "actions" }, button("Forget", () => forgetPlan(slot, m, actions)), ok), err);
-  showLeaf(asked, h("p", { class: "big" }, m.content), h("p", { class: "bad" }, reason(m.quarantine_reason)), slot,
+  const actions = () => slot.replaceChildren(h("div", { class: "actions" }, button("Forget", () => forgetPlan(slot, m, actions), "primary", "eraser"), ok), err);
+  showLeaf(asked, h("div", { class: "top" }, tile("lock", "warn"), badge(reason(m.quarantine_reason), "warn")), h("p", { class: "big" }, m.content), slot,
     facts([["Source", m.source.origin], ["Saved by", m.source.written_by && byName(m.source.written_by)], ["Saved", time(m.source.created)], ["Project", m.project && projectName(m.project)]]),
     m.replaces.length > 0 && h("section", {}, h("h2", {}, "Approving replaces"), h("ul", { class: "lines" }, m.replaces.map((o) => h("li", { class: "say" }, o.content)))));
   if (!locked()) actions();
@@ -586,11 +687,11 @@ function agentLeaf(c, tags, asked) {
     group("Mask", [["email", "E-mail"], ["phone", "Phone"], ["amount", "Amounts"], ["link", "Links"]].map(([v, l]) => box("mask", v, c.mask.includes(v), l))),
     field("Mask these words", words),
   ], () => save(entry(), "Saved"));
-  if (limited) f.querySelector(".actions").append(button("Remove limits", () => save(null, "Limits removed").catch((e) => notice(e.message)), "plain"));
+  if (limited) f.querySelector(".actions").append(button("Remove limits", () => save(null, "Limits removed").catch((e) => notice(e.message))));
   let timer;
   f.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(preview, 200); });
   if (locked()) f.querySelectorAll("input, button").forEach((i) => { i.disabled = true; });
-  showLeaf(asked, h("h2", { class: "big" }, client), f, !locked() && h("section", {}, title, shown));
+  showLeaf(asked, h("div", { class: "who title" }, avatar(client), h("h2", { class: "big" }, client)), f, !locked() && h("section", {}, title, shown));
   preview();
 }
 
@@ -602,7 +703,7 @@ async function checksLeaf(at, asked) {
   const names = { min_similarity: [`${closeness()} needed`, 0, 1, 0.01], min_coverage: ["Words needed", 0, 1, 0.05], vector_weight: [`Weight of ${closeness().toLowerCase()}`, 0, 5, 0.25] };
   const values = { ...r.ranking };
   const same = () => Object.keys(names).every((k) => values[k] === r.ranking[k]);
-  const err = h("p", { class: "error", role: "alert" }), save = button("Save"), found = h("p", { class: "small" });
+  const err = h("p", { class: "error", role: "alert" }), save = button("Save", null, "primary"), found = h("p", { class: "small" });
   const inputs = Object.entries(names).map(([k, [label, min, max, step]]) => {
     const i = h("input", { type: "range", min, max, step, id: `set-${k}`, disabled: locked() }), o = h("output", { class: "num", for: `set-${k}` });
     const show = () => { i.value = values[k]; o.textContent = values[k].toFixed(2); };
@@ -620,7 +721,7 @@ async function checksLeaf(at, asked) {
     notice(text, { label: "Undo", run: async () => { await api("tuning", { ranking: before }); await render(true); } });
   };
   save.addEventListener("click", submit(save, err, () => put({ ...values }, "Recall settings saved")));
-  const find = button("Suggest", null, "plain");
+  const find = button("Suggest", null, "", "sparkles");
   find.addEventListener("click", submit(find, err, async () => {
     const s = await api("checks/suggest");
     Object.assign(values, s.suggested);
@@ -629,29 +730,29 @@ async function checksLeaf(at, asked) {
     found.textContent = `Passes ${s.new_passed} of ${s.total}. On questions it was not tuned on: ${s.held_out} of ${s.total}.`;
     save.disabled = same();
   }));
-  const state = (ok) => (ok ? "Right" : h("span", { class: "bad" }, "Wrong"));
+  const state = (ok) => badge(ok ? "Right" : "Wrong", ok ? "good" : "bad");
   function draw() {
     save.disabled = same();
     const rows = (tried || r).checks;
-    const total = tried ? `${tried.passed} to ${tried.new_passed} of ${tried.total} right` : `${r.passed} of ${r.total} right`;
-    box.replaceChildren(h("h2", {}, `Checks: ${total}`), rows.length ? h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Question"), h("th", {}, tried ? "Before" : "Result"), tried && h("th", {}, "After"))),
+    const right = tried ? tried.new_passed : r.passed, total = tried ? `of ${r.total} right, was ${tried.passed}` : `of ${r.total} right`;
+    box.replaceChildren(h("h2", {}, "Checks"), r.total > 0 ? ring(right, r.total, total) : "", rows.length ? h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Question"), h("th", {}, tried ? "Before" : "Result"), tried && h("th", {}, "After"))),
       h("tbody", {}, rows.map((c) => h("tr", {}, h("td", {}, h("a", { href: address("recall", null, { q: c.query }) }, c.query), h("div", { class: "quiet small" }, c.expect_text || (c.expect ? c.expect : "Should find nothing"))),
         h("td", {}, state(c.ok)), tried && h("td", {}, state(c.new_ok)))))) : h("p", {}, "Ask something, then mark the right answer."));
   }
   const isDefault = Object.keys(names).every((k) => r.ranking[k] === r.default[k]);
   showLeaf(asked, h("section", {}, h("h2", {}, "Settings"), inputs.map((i) => i.el),
-    !locked() && h("div", { class: "actions" }, save, r.total >= 4 && find, !isDefault && button("Defaults", () => put(null, "Back to the defaults").catch((e) => notice(e.message)), "plain")), found, err), h("section", {}, box));
+    !locked() && h("div", { class: "actions" }, save, r.total >= 4 && find, !isDefault && button("Defaults", () => put(null, "Back to the defaults").catch((e) => notice(e.message)))), found, err), h("section", {}, box));
   draw();
 }
 
 const layerTable = (layers) => h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Where"), h("th", { class: "r" }, "Searched"), h("th", { class: "r" }, "Found"))),
-  h("tbody", {}, layers.map((l) => h("tr", {}, h("td", {}, l.name), h("td", { class: "r num" }, `${l.looked_at.toLocaleString("en-GB")} ${l.unit}`), h("td", { class: `r num${l.ok ? "" : " bad"}` }, l.found.length || "None")))));
+  h("tbody", {}, layers.map((l) => h("tr", {}, h("td", {}, l.name), h("td", { class: "r num" }, `${l.looked_at.toLocaleString("en-GB")} ${l.unit}`), h("td", { class: "r" }, l.found.length ? badge(`${l.found.length} found`, "bad") : badge("None", l.ok ? "good" : "bad"))))));
 async function receiptLeaf(at, id, asked) {
   const r = await api(`receipts/${encodeURIComponent(id)}`);
   if (at.late()) return;
   if (r.demo) return demoReceipt(r, asked);
-  showLeaf(asked, h("p", { class: "big" }, !r.genuine ? "This receipt was changed." : !r.ok ? "Something is left." : r.complete ? "Gone everywhere." : "Gone from the store, still in a backup."),
-    facts([["Receipt", h("code", {}, r.receipt)], ["Forgotten", time(r.ts)], ["Signature", r.genuine ? "Valid" : h("span", { class: "bad" }, "Does not match")]]),
+  showLeaf(asked, h("div", { class: "top" }, tile("shield-check", r.genuine && r.ok ? "good" : "bad")), h("p", { class: "big" }, !r.genuine ? "This receipt was changed." : !r.ok ? "Something is left." : r.complete ? "Gone everywhere." : "Gone from the store, still in a backup."),
+    facts([["Receipt", h("code", {}, r.receipt)], ["Forgotten", time(r.ts)], ["Signature", r.genuine ? badge("Valid", "good") : badge("Does not match", "bad")]]),
     h("section", {}, h("h2", {}, "Checked just now"), layerTable(r.layers)),
     r.backups.length > 0 && h("section", {}, h("h2", {}, "Backups that still hold it"), h("ul", { class: "lines" }, r.backups.map((b) => h("li", {}, h("code", {}, b.name), h("p", { class: "quiet small" }, `${date(b.created)}. Remove it with: rk backup scrub`))))));
 }
@@ -659,7 +760,7 @@ async function receiptLeaf(at, id, asked) {
 // The static demo (demo/) has no files, git or backups to search, and nothing to sign with. It says so.
 function demoReceipt(r, asked) {
   const here = r.demo === "browser";
-  showLeaf(asked, h("p", { class: "big" }, !r.ok ? "Something is left." : here ? "Gone from this browser." : "Gone from the sample store, still in a backup."),
+  showLeaf(asked, h("div", { class: "top" }, tile("shield-check", r.ok ? "" : "bad"), badge("Demo receipt", "accent")), h("p", { class: "big" }, !r.ok ? "Something is left." : here ? "Gone from this browser." : "Gone from the sample store, still in a backup."),
     facts([["Receipt", h("code", {}, r.receipt)], ["Forgotten", time(r.ts)], ["Signature", "None, this is a demo receipt"]]),
     h("section", {}, h("h2", {}, here ? "Checked just now" : "Checked when the sample was made"), layerTable(r.layers)),
     here && h("section", {}, h("h2", {}, "Not searched"), h("ul", { class: "lines" },
@@ -669,39 +770,44 @@ function demoReceipt(r, asked) {
 }
 
 const VERBS = { remember: "Saved", correct: "Corrected", keep: "Settled", merge: "Merged", both: "Kept both", approve: "Approved", undo: "Undid", forget: "Forgot", access: "Changed access", check: "Added a check", "check-removed": "Removed a check", tuning: "Changed recall settings", project: "Updated a project", import: "Imported" };
+const ACTION_ICONS = { remember: "plus", correct: "pencil", keep: "scale", merge: "scale", both: "scale", approve: "check", undo: "undo-2", forget: "eraser", access: "lock", check: "list-checks", "check-removed": "list-checks", tuning: "sliders-horizontal", project: "folder-kanban" };
 const RECORDS = {
   async activity() {
     // a run of the same small step by the same person on one day is one line
-    const rows = [];
-    for (const e of await api("operations")) {
+    const [log, all] = await Promise.all([api("operations"), api("memories?status=all")]);
+    const text = new Map(all.items.map((m) => [m.id, m.content])), rows = [];
+    for (const e of log) {
       const last = rows[rows.length - 1];
       if (last && !e.op && !e.receipt && !e.client && last.action === e.action && last.actor === e.actor && last.ts.slice(0, 10) === e.ts.slice(0, 10)) last.times = (last.times || 1) + 1;
       else rows.push({ ...e });
     }
-    if (!rows.length) return { first: null, body: h("p", { class: "empty" }, "Nothing yet.") };
-    return { first: null, body: h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "Who"), h("th", {}, "What"), h("td", {}))),
-      h("tbody", {}, rows.map((e) => h("tr", {}, h("td", { class: "num" }, h("span", { title: time(e.ts) }, date(e.ts))), h("td", {}, byName(e.actor)),
-        h("td", {}, e.receipt ? h("a", { href: address("records", e.receipt) }, "Forgot") : e.ids?.length && e.ids[0].startsWith("mem_") ? h("a", { href: address("memory", e.ids[0]) }, VERBS[e.action] || sentence(e.action)) : e.action === "project" ? h("a", { href: address("projects", e.ids[0]) }, VERBS.project) : VERBS[e.action] || sentence(e.action.replaceAll("-", " ")), e.client && ` for ${e.client}`, e.times && `, ${e.times} times`),
-        h("td", { class: "r" }, e.undoable && !locked() ? link("Undo", async () => { try { await api("undo", { operation: e.op }); await refresh(); notice("Undone"); } catch (err) { notice(err.message); } }) : e.blocked === "already undone" ? "Undone" : null)))))) };
+    if (!rows.length) return { first: null, body: nothing("activity", "Nothing yet.") };
+    return { first: null, body: card("Activity", "activity", null, h("div", { class: "scroll" }, h("table", { class: "log" }, h("thead", {}, h("tr", {}, h("th", {}, "What"), h("th", {}, "Who"), h("th", {}, "When"), h("td", {}))),
+      h("tbody", {}, rows.map((e) => h("tr", {},
+        h("td", {}, h("span", { class: "what" }, tile(ACTION_ICONS[e.action] || "activity"), h("span", {}, e.receipt ? h("a", { href: address("records", e.receipt) }, "Forgot") : e.ids?.length && e.ids[0].startsWith("mem_") ? h("a", { href: address("memory", e.ids[0]) }, VERBS[e.action] || sentence(e.action)) : e.action === "project" ? h("a", { href: address("projects", e.ids[0]) }, VERBS.project) : VERBS[e.action] || sentence(e.action.replaceAll("-", " ")), e.client && ` for ${e.client}`, e.times && `, ${e.times} times`, text.has(e.ids?.[0]) && h("span", { class: "under" }, text.get(e.ids[0]))))),
+        h("td", {}, byName(e.actor)), h("td", { class: "num" }, h("span", { title: time(e.ts) }, date(e.ts))),
+        h("td", { class: "r" }, e.undoable && !locked() ? link("Undo", async () => { try { await api("undo", { operation: e.op }); await refresh(); notice("Undone"); } catch (err) { notice(err.message); } }) : e.blocked === "already undone" ? badge("Undone") : null)))))))};
   },
   async receipts() {
     const rows = await api("receipts");
-    if (!rows.length) return { first: null, body: h("p", { class: "empty" }, "Nothing was forgotten yet.") };
-    return { first: rows[0].receipt, body: h("ul", {}, rows.map((r) => h("li", { class: "item" }, open("records", r.receipt, h("p", { class: "say" }, `Forgotten ${date(r.ts)}`),
-      under(byName(r.actor), plural(r.ids.length, "memory", "memories"), r.demo && "Demo receipt", h("code", {}, r.receipt)))))) };
+    if (!rows.length) return { first: null, body: nothing("shield-check", "Nothing was forgotten yet.") };
+    return { first: rows[0].receipt, body: card("Receipts", "shield-check", null, h("ul", { class: "rows" }, rows.map((r) => h("li", { class: "item" }, tile("shield-check"), open("records", r.receipt, h("p", { class: "say" }, `Forgotten ${date(r.ts)}`),
+      under(byName(r.actor), plural(r.ids.length, "memory", "memories"), h("code", {}, r.receipt))), r.demo && badge("Demo receipt", "accent"))))) };
   },
   async backups() {
     const rows = await api("backups");
-    if (!rows.length) return { first: null, body: h("p", { class: "empty" }, "No backups yet. Make one with ", h("code", {}, "rk backup create"), ".") };
-    return { first: null, body: h("ul", {}, rows.map((b) => h("li", { class: "item" }, h("div", { class: "open" }, h("p", { class: "say" }, date(b.created)),
-      under(plural(b.memories, "memory", "memories"), b.forgotten.length ? h("strong", {}, `Still holds ${b.forgotten.length} forgotten`) : null, !b.found && "File not found", b.sample && "Sample", h("code", {}, b.name)))))) };
+    if (!rows.length) return { first: null, body: nothing("database-backup", "No backups yet. Make one with ", h("code", {}, "rk backup create"), ".") };
+    return { first: null, body: card("Backups", "database-backup", null, h("ul", { class: "rows" }, rows.map((b) => h("li", { class: "item" }, tile("database-backup"), h("div", { class: "open" }, h("p", { class: "say" }, date(b.created)),
+      under(plural(b.memories, "memory", "memories"), h("code", {}, b.name))),
+      h("span", { class: "badges" }, b.forgotten.length > 0 && badge(`Still holds ${b.forgotten.length} forgotten`, "warn"), !b.found && badge("File not found", "bad"), b.sample && badge("Sample")))))) };
   },
   async health() {
     const d = await api("health");
     const names = d.labels || { missing_from_index: "Files missing from the index", orphan_index_rows: "Index rows without a file", orphan_fts_rows: "Search rows without a file", orphan_vectors: "Vectors without a file", content_mismatch: "Index text that differs from the file", wrong_file_name: "Files with the wrong name", dangling_links: "Links to nothing", uncommitted_changes: "Changes not in git" };
-    return { first: null, body: h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, d.ok ? "All good" : "Run rk reindex, then rk doctor"), h("th", { class: "r" }, "Found"))),
-      h("tbody", {}, Object.entries(names).map(([k, label]) => h("tr", {}, h("td", {}, label), h("td", { class: `r num${d[k].length ? " bad" : ""}` }, d[k].length || "None"))),
-        "interrupted_write" in d && h("tr", {}, h("td", {}, "Interrupted write"), h("td", { class: "r" }, d.interrupted_write ? "Yes" : "None"))))) };
+    const row = (label, ok, text) => h("li", { class: "item tight" }, tile(ok ? "check" : "triangle-alert", ok ? "good" : "bad"), h("p", { class: "say open" }, label), badge(text, ok ? "good" : "bad"));
+    return { first: null, body: card("Health", "heart-pulse", badge(d.ok ? "All good" : "Run rk reindex, then rk doctor", d.ok ? "good" : "bad"), h("ul", { class: "rows" },
+      Object.entries(names).map(([k, label]) => row(label, !d[k].length, d[k].length ? `${d[k].length} found` : "None")),
+      "interrupted_write" in d && row("Interrupted write", !d.interrupted_write, d.interrupted_write ? "Yes" : "None"))) };
   },
 };
 
@@ -715,16 +821,16 @@ async function render(force = false) {
     $("demo").hidden = !info.demo;
   }
   $("nav").replaceChildren(...Object.entries(VIEWS).map(([k, v]) =>
-    h("a", { href: address(k), "aria-current": k === at.view && "page" }, v.title, k === "review" && info.waiting > 0 && h("span", { class: "num" }, info.waiting))));
+    h("a", { href: address(k), "aria-current": k === at.view && "page" }, h("span", { class: "ico" }, icon(v.icon)), h("span", {}, v.title), k === "review" && info.waiting > 0 && h("span", { class: "count num" }, info.waiting))));
   document.title = `${VIEWS[at.view].title}, recall-kit`;
   const view = VIEWS[at.view];
   const part = at.view === "records" ? at.id || "" : "";
   const shellKey = `${at.view}|${part}|${at.view === "memory" ? "" : at.q.get("by") || ""}`;
   const listKey = `${shellKey}|${at.q}`;
-  spine(at).catch(() => {});
+  book.dataset.view = at.view;
   try {
     if (shown.shell !== shellKey) {
-      main.replaceChildren(...view.shell(at), h("div", { id: "list", "aria-busy": "true" }, h("p", { class: "quiet" }, "Loading")));
+      main.replaceChildren(...view.shell(at), h("div", { id: "list", "aria-busy": "true" }, h("div", { class: "card loading" }, "Loading")));
       shown = { shell: shellKey };
     } else {
       // filters changed from elsewhere (back button, a link): keep the controls in step
@@ -738,6 +844,7 @@ async function render(force = false) {
       $("list").replaceChildren(...[body].flat());
       $("list").removeAttribute("aria-busy");
     }
+    if (at.view === "memory") spine(at).catch(() => {});
   } catch (e) { if (!late()) { shown.list = null; $("list")?.replaceChildren(failed(e)); hideLeaf(); } return; }
   const asked = Boolean(at.id) && !(at.view === "records" && at.id in RECORDS);
   const id = asked ? at.id : shown.first;
@@ -749,7 +856,7 @@ async function render(force = false) {
     await view.leaf(at, id, asked);
     if (late()) return;
     shown.leaf = leafKey;
-    if (asked && matchMedia("(max-width: 860px)").matches) scrollTo(0, 0);
+    if (asked && matchMedia("(max-width: 760px)").matches) scrollTo(0, 0);
   } catch (e) { if (!late()) showLeaf(asked, h("p", { class: "big", role: "alert" }, e.message)); }
 }
 function hideLeaf() { leaf.className = ""; leaf.replaceChildren(); book.classList.remove("has-leaf"); shown.leaf = null; }

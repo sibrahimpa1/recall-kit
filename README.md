@@ -8,7 +8,7 @@ file with a source and a git history, and a person can see, correct, limit or er
 
 **[Open the live demo](https://sibrahimpa1.github.io/recall-kit/)**. It runs in your browser with made-up data. Nothing you type leaves it.
 
-![Memory: the timeline on the left, one memory with its source, versions and readers on the right](docs/img/memory.png)
+![Memory: a map of every memory by project, and one memory with its source, versions and readers beside it](docs/img/memory.png)
 
 All names, companies and dates in this repo and its demo are made up.
 
@@ -47,7 +47,7 @@ their right answers, try other settings against them, and save only what helps.
 
 ![Recall: evidence for each answer, settings and saved checks](docs/img/recall.png)
 
-**Travels in time.** Drag the line in the margin, or use `--as-of`, to get the memory as it was on that day.
+**Travels in time.** Drag the line under the map, or use `--as-of`, to get the memory as it was on that day.
 Forgotten items are gone from the past as well. [Screenshot](docs/img/time-travel.png)
 
 **Carries projects over.** Status, blockers, next steps, follow-ups and decisions, ready for the next session

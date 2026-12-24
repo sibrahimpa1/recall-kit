@@ -27,13 +27,14 @@ def main(base: str) -> None:
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM") or None)
         for name, route in SHOTS.items():
-            page = browser.new_page(viewport={"width": 1400, "height": 860}, device_scale_factor=1.5)
+            page = browser.new_page(viewport={"width": 1400, "height": 1000}, device_scale_factor=1.5)
             page.goto(f"{base}/{route}")
             page.wait_for_selector("#list:not([aria-busy])", state="attached")
             page.wait_for_selector("#leaf.leaf")
             if name == "memory":  # one with a history
                 page.click("a.open:has-text('main contact')")
                 page.mouse.move(0, 0)
+                page.evaluate("scrollTo(0, 0)")
             page.wait_for_timeout(500)
             page.screenshot(path=OUT / f"{name}.png")
             page.close()

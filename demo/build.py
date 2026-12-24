@@ -33,7 +33,7 @@ from recall_kit.store import MAX_CONTENT, MAX_FIELD, MemoryStore
 HERE = Path(__file__).parent
 SCRIPTS = ("page.js", "engine.js", "search.js", "rules.js")
 CSP = (
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; "
     "base-uri 'none'; form-action 'none'"
 )
 
@@ -181,7 +181,7 @@ def build(out: Path, home: Path) -> MemoryStore:
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     (out / "index.html").write_text(page())
-    for name in ("app.js", "style.css"):
+    for name in ui.ASSETS:
         shutil.copyfile(ui.WEB / name, out / name)
     for name in SCRIPTS:
         shutil.copyfile(HERE / name, out / name)
