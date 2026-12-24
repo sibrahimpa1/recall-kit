@@ -13,7 +13,9 @@ command you can run; nothing depends on the author being around.
 | TLS | Caddy (`deploy/Caddyfile`) | certificates renew automatically |
 | Scheduled jobs | host crontab (`deploy/crontab.example`) | brief, backup + verify, off-site copy, doctor |
 
-The markdown files are the source of truth. `index.sqlite` can always be deleted and rebuilt.
+The markdown files are the source of truth. `index.sqlite` can always be deleted and rebuilt. `reads.sqlite`
+holds which client was given which memory (ids and times); without it, clients are not told about changes to
+what they read before. `rk notices` prints what each client was told and what it hears next.
 
 ## 2. Install
 
@@ -64,7 +66,7 @@ You can also edit the markdown files by hand (in an editor or Obsidian). Then ru
 | `401 unauthorized` | token missing, mistyped or revoked | compare `sha256(secret)` with the line in `RECALL_TOKENS`; restart after changing `.env` |
 | `lacks the 'write' scope` | token is read-only | issue a token with the right scopes, or keep it read-only on purpose |
 | `Invalid Host header` in logs | `RECALL_ALLOWED_HOSTS` misses your domain | add `memory.example.com` (and `:*` variants if you use ports) |
-| Recall misses something you know is there | `rk stats` shows `embedder: hashing-v1-384` (the keyword-level fallback) | `uv sync --extra semantic` (Docker: `SEMANTIC=1`); the store re-indexes itself on the next start |
+| Recall misses something you know is there | `rk stats` shows `embedder: hashing-v2-384` (the keyword-level fallback) | `uv sync --extra semantic` (Docker: `SEMANTIC=1`); the store re-indexes itself on the next start |
 | Recall returns nothing for a vague question | the relevance gate found no real evidence | expected; ask with the client's or project's name, or check `rk list` |
 | A bad import | wrong file or too much noise | `rk list` shows the `imported` tag and source; `rk forget <id> --yes` per item, or restore last night's backup |
 | `rk doctor` reports `orphan_*` or `missing_from_index` | index out of sync (crash mid-write, a restored old index) | `rk reindex`; recall already ignores and heals orphans |

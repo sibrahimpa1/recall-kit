@@ -70,5 +70,9 @@ The assistants' own subscriptions don't change. recall-kit adds a shared memory 
 - `forget` rewrites the git history of the store, so commit ids change after a deletion.
 - Backups taken before a `forget` still contain the item until `rk backup scrub` or rotation. The store knows
   the backups it made, not copies you moved elsewhere.
+- A notice goes to a client by name, once. If the same client has several sessions open, the first one to ask
+  gets it; the others can call `memory_updates` with `again`. It reaches an agent when it next asks, not in the
+  middle of its work, and whether the agent acts on it is up to the model. A client without a name
+  (`RECALL_CLIENT` or a token name) gets none.
 - Masking finds e-mail addresses, phone numbers, amounts, links and words you list, by pattern. It is not a
   privacy classifier.

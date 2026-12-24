@@ -25,6 +25,13 @@ Plain `uv sync` works too, with keyword-level recall and no download.
 
 ## What it does
 
+**Tells the agents that got it wrong.** An agent that read "net-30" goes on using it after you correct it to
+net-45. So the store remembers which client was given which memory, and that client's next recall says what
+changed: the old text beside the new one, or that a memory was withdrawn. You see who still has the old
+version, and who was told and when.
+
+![Agents: one client, with the correction it will hear about with its next question](docs/img/notices.png)
+
 **Settles contradictions.** Memories that disagree are joined into one question. Keep one, write a new one,
 or say both are true. Every decision can be undone until something newer builds on it.
 
@@ -69,6 +76,7 @@ memory is changed or deleted, and an `AGENTS.md` for other agents.
 | `memory_resolve` | write | settle memories that disagree: keep one, merge, or mark both as true |
 | `memory_undo` | write | take back a remember, correct or resolve (own operations; `admin` for anyone's) |
 | `memory_forget` | forget | without `confirm`: the deletion plan. With it: hard delete, checked layer by layer, with a receipt |
+| `memory_updates` | read | what changed among the memories this client was given. Recall and `project_resume` deliver it by themselves, once; `again` repeats it |
 | `memory_history`, `memory_conflicts`, `memory_stats` | read | versions with commits, disagreeing pairs, store info |
 | `project_update`, `project_add`, `project_close`, `project_decide` | write | status, blockers, next steps, follow-ups (due dates), decisions with rationale |
 | `project_resume`, `project_list`, `daily_brief` | read | the briefing a fresh session needs |
@@ -82,6 +90,7 @@ rk correct ID TEXT --source S                     rk history ID
 rk conflicts                                      rk resolve ID ID --keep ID | --merge TEXT --source S | --both
 rk log                                            rk undo OPERATION
 rk forget ID [--yes]                              rk receipts [RECEIPT]
+rk notices [CLIENT]
 rk access list|set|remove|preview                 rk check add|remove|run|tune
 rk project update|add|close|decide|list           rk resume SLUG     rk brief     rk ics
 rk backup create|verify|restore|scrub|prune       rk doctor     rk reindex     rk stats
@@ -156,6 +165,7 @@ not been run for this repo, and CI skips it without a key.
 - Text that looks like an instruction to the agent, or like a secret, is held back until a person approves it.
 - A write that is interrupted is finished or rolled back on the next start.
 - Backups are encrypted with AES-256-GCM. A restore is verified in full before it replaces anything.
+- The log of who read what holds ids and times, never text. It stays on this computer, outside git and backups.
 - Over stdio a client runs as you and could read the files directly, so its view is a filter, not a wall.
 
 [Handover and runbooks](docs/handover.md) · [Compared with built-in memory, and its limits](docs/tool-comparison.md)
@@ -171,6 +181,7 @@ uv run python demo/build.py                                        # the live de
 The demo is the same page with a browser version of the store in [`demo/`](demo/). Its data comes from
 `rk demo`, and [`tests/test_demo.py`](tests/test_demo.py) compares its answers with the server's. It searches
 with the hashing embedder, not the semantic model. It has no files, git history or backups, so its deletion
-receipts cover only the browser's copy and are not signed.
+receipts cover only the browser's copy and are not signed. No agent is connected to it either, so it shows
+who will be told, and the sample shows who was.
 
 Built by [Senka Ibrahimpašić](https://github.com/sibrahimpa1). [MIT License](LICENSE).
