@@ -29,7 +29,7 @@ import yaml
 from . import review, tuning
 from .embed import Embedder, cosine, default_embedder
 from .forgetting import Forgetter, overlap
-from .gitrepo import GitRepo
+from .gitrepo import GitBusy, GitRepo
 from .index import Index
 from .models import MEMORY_TYPES, Memory, utcnow
 from .safety import content_hash, disagrees, screen
@@ -111,6 +111,20 @@ class MemoryStore:
                 if self._depth == 0:
                     fcntl.flock(self._lockfile, fcntl.LOCK_UN)
                     self._lockfile.close()
+
+    @contextmanager
+    def _git_quiet(self) -> Iterator[None]:
+        """No git maintenance while a memory is erased: a repack that has already read the text would
+        write it back after the check."""
+        quiet = self.git.quiet()
+        try:
+            quiet.__enter__()
+        except GitBusy as exc:
+            raise StoreError(str(exc)) from exc
+        try:
+            yield
+        finally:
+            quiet.__exit__(None, None, None)
 
     def close(self) -> None:
         self.index.close()
@@ -515,7 +529,7 @@ class MemoryStore:
 
     def forget(self, mem_id: str, *, cascade: bool = True, actor: str = "local") -> dict[str, Any]:
         """Hard delete: file, git history, FTS, vectors, conflicts. The audit entry keeps ids only."""
-        with self.lock():
+        with self.lock(), self._git_quiet():
             victims = self.chain(mem_id) if cascade else [self.get(mem_id)]
             if not victims:
                 raise StoreError(f"memory {mem_id} not found")
@@ -540,7 +554,7 @@ class MemoryStore:
 
     def forget_buried(self) -> list[str]:
         """Erase whatever is here although it was forgotten elsewhere (a restored or old backup)."""
-        with self.lock():
+        with self.lock(), self._git_quiet():
             ids = [r["id"] for r in self.forgetter.buried() if _ID.fullmatch(r["id"])]
             ids = [i for i in ids if self._path(i).exists()]
             if ids:
@@ -577,7 +591,7 @@ class MemoryStore:
 
     def _erase(self, ids: list[str]) -> None:
         """Remove memories from every layer. Safe to repeat: `recover` runs it again after a crash."""
-        with self.lock():
+        with self.lock(), self._git_quiet():
             texts = [m.content for i in ids if (m := self.load(i))]
             # detach any surviving neighbours that point at the victims
             for m in self.all():

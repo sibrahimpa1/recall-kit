@@ -18,6 +18,7 @@ GROUPS = {
     "test_forgetting": "Verified forgetting",
     "test_access": "Client views and masking",
     "test_tuning": "Explain and tuning",
+    "test_git_upkeep": "Git upkeep and complete backups",
     "test_hardening": "Security and crash safety",
     "test_semantic": "Semantic model",
 }

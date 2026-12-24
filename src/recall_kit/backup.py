@@ -4,7 +4,8 @@ Format (`.rkb`): MAGIC | salt(16) | nonce(12) | AES-256-GCM(tar.gz of the store)
 Key = scrypt(passphrase, salt). The passphrase comes from RECALL_BACKUP_PASSPHRASE only.
 The archive contains the markdown files, project files, audit log and the full .git history;
 the SQLite index is left out and rebuilt on restore (it is derived data).
-A manifest of sha256 hashes rides inside the archive and is checked after every restore.
+A manifest of sha256 hashes rides inside the archive and is checked after every restore, and the git
+history is checked for missing objects both before it is archived and after it is unpacked.
 """
 
 from __future__ import annotations
@@ -18,8 +19,9 @@ import secrets
 import shutil
 import tarfile
 import tempfile
+import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,11 +31,14 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from .forgetting import register
+from .gitrepo import GitRepo
 from .models import utcnow
 from .review import read_jsonl
 
 MAGIC = b"RKBACKUP1"
 EXCLUDE = {"index.sqlite", "index.sqlite-wal", "index.sqlite-shm", ".lock", ".journal"}
+
+PAUSES = (0.2, 0.6, 1.8)  # seconds before another try
 
 
 class BackupError(RuntimeError):
@@ -58,12 +63,59 @@ def _locked(home: Path) -> Iterator[None]:
         yield
 
 
+def _transient(rel: Path) -> bool:
+    """Files git makes while it works. They are not history, and a restored `index.lock` would block
+    the store."""
+    if rel.parts[0] != ".git":
+        return False
+    return rel.name.endswith(".lock") or rel.name == "gc.pid" or rel.name.startswith(("tmp_", ".tmp-"))
+
+
 def _files(home: Path) -> list[Path]:
     out = []
     for p in sorted(home.rglob("*")):
-        if p.is_file() and p.name not in EXCLUDE and p.suffix not in (".tmp", ".rkb", ".part"):
+        rel = p.relative_to(home)
+        if rel.parts[0] == ".git":
+            if not p.is_dir() and not _transient(rel):
+                out.append(p)
+        elif p.is_file() and p.name not in EXCLUDE and p.suffix not in (".tmp", ".rkb", ".part"):
             out.append(p)
     return out
+
+
+def _refs_dir(home: Path) -> None:
+    """Only files are copied and archived. After a gc `.git/refs` has none, but without the folder git
+    does not see a repository."""
+    if (home / ".git").is_dir():
+        (home / ".git" / "refs").mkdir(exist_ok=True)
+
+
+def _stage(home: Path, copy: Path) -> None:
+    """A complete copy of the store, or an error. The store's lock keeps recall-kit out; the person's
+    own git does not know that lock, so what was copied is checked and copied again if need be."""
+    git = GitRepo(home)
+    problem = ""
+    for pause in (0.0, *PAUSES):
+        time.sleep(pause)
+        shutil.rmtree(copy, ignore_errors=True)
+        copy.mkdir(mode=0o700)
+        try:
+            with _locked(home), git.quiet(required=False):
+                for p in _files(home):
+                    to = copy / p.relative_to(home)
+                    to.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, to)
+                refs = git.refs()
+        except FileNotFoundError as exc:
+            problem = f"{Path(exc.filename).name} was moved while it was read"
+            continue
+        _refs_dir(copy)
+        staged = GitRepo(copy)
+        found = staged.problem()
+        if found is None and staged.refs() == refs:
+            return
+        problem = found or "a branch moved while it was read"
+    raise BackupError(f"no backup was made: the git history could not be copied completely ({problem})")
 
 
 def _manifest(home: Path) -> dict[str, str]:
@@ -76,15 +128,17 @@ def _manifest(home: Path) -> dict[str, str]:
 
 def _archive(home: Path, created: str) -> tuple[bytes, dict[str, str]]:
     buf = io.BytesIO()
-    # hold the store's lock, or a write in progress would be archived half done
-    with _locked(home), tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        manifest = _manifest(home)
-        for p in _files(home):
-            tar.add(p, arcname=str(p.relative_to(home)))
-        data = json.dumps({"created": created, "files": manifest}).encode()
-        info = tarfile.TarInfo("MANIFEST.json")
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
+    with tempfile.TemporaryDirectory(prefix="recall-backup-") as tmp:
+        copy = Path(tmp) / "store"
+        _stage(home, copy)
+        manifest = _manifest(copy)
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for p in _files(copy):
+                tar.add(p, arcname=str(p.relative_to(copy)))
+            data = json.dumps({"created": created, "files": manifest}).encode()
+            info = tarfile.TarInfo("MANIFEST.json")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
     return buf.getvalue(), manifest
 
 
@@ -162,40 +216,60 @@ def restore(
     passphrase: str | None = None,
     force: bool = False,
     forgotten: Path | None = None,
+    without_history: bool = False,
 ) -> dict[str, Any]:
     """Unpack and check next to the target, then swap. Whatever is wrong with the backup or the
     passphrase, a store that is already there is untouched until the replacement has been verified.
 
     What was forgotten stays forgotten: tombstones from the store being replaced, and from
-    `forgotten` (a tombstones.jsonl saved elsewhere), are applied before the swap."""
+    `forgotten` (a tombstones.jsonl saved elsewhere), are applied before the swap.
+
+    `without_history` saves the files of a backup whose git history is damaged: history starts anew."""
     pw = _passphrase(passphrase)
     occupied = target.exists() and any(target.iterdir())
     if occupied and not force:
         raise BackupError(f"{target} is not empty; pass --force to replace it")
     plain = _decrypt(path, pw)
     target.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}-restore-", dir=target.parent))
-    try:
-        result = _unpack(
-            plain, staging, forgotten=[p for p in (target if occupied else None, forgotten) if p]
-        )
-        if target.exists():
-            retired = staging.with_name(staging.name + "-old")
-            target.rename(retired)
-            try:
+    # hold the live store still: something forgotten now must not come back with the swap
+    with _locked(target) if occupied else nullcontext():
+        staging = Path(tempfile.mkdtemp(prefix=f".{target.name}-restore-", dir=target.parent))
+        try:
+            result = _unpack(
+                plain,
+                staging,
+                forgotten=[p for p in (target if occupied else None, forgotten) if p],
+                without_history=without_history,
+            )
+            if target.exists():
+                retired = staging.with_name(staging.name + "-old")
+                target.rename(retired)
+                try:
+                    staging.rename(target)
+                except OSError:
+                    retired.rename(target)
+                    raise
+                _discard(retired)
+            else:
                 staging.rename(target)
-            except OSError:
-                retired.rename(target)
-                raise
-            shutil.rmtree(retired)
-        else:
-            staging.rename(target)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     return {"restored_to": str(target), **result}
 
 
-def _unpack(plain: bytes, target: Path, forgotten: list[Path] | None = None) -> dict[str, Any]:
+def _discard(old: Path) -> None:
+    """The replaced store. It may hold what was forgotten, so it must not stay behind unnoticed."""
+    for pause in (0.0, *PAUSES):
+        time.sleep(pause)
+        shutil.rmtree(old, ignore_errors=True)
+        if not old.exists():
+            return
+    raise BackupError(f"the store was restored, but the old one is still in {old}; delete it by hand")
+
+
+def _unpack(
+    plain: bytes, target: Path, forgotten: list[Path] | None = None, *, without_history: bool = False
+) -> dict[str, Any]:
     with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
         tar.extractall(target, filter="data")
     manifest = json.loads((target / "MANIFEST.json").read_text())
@@ -204,6 +278,17 @@ def _unpack(plain: bytes, target: Path, forgotten: list[Path] | None = None) -> 
     bad = sorted(k for k, v in manifest["files"].items() if actual.get(k) != v)
     if bad:
         raise BackupError(f"restore verification failed for {bad}")
+    for p in (target / ".git").rglob("*"):  # an older version archived these as well
+        if _transient(p.relative_to(target)):
+            p.unlink(missing_ok=True)
+    _refs_dir(target)
+    if without_history:
+        shutil.rmtree(target / ".git", ignore_errors=True)
+    elif problem := GitRepo(target).problem():
+        raise BackupError(
+            f"the git history in this backup is incomplete ({problem}); use another backup, or restore"
+            " only its current files with --without-history"
+        )
     from .store import MemoryStore  # late import: the store rebuilds the index on open
 
     _carry_over(target, forgotten or [])

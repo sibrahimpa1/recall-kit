@@ -2,6 +2,11 @@
 
 Commit messages carry only ids and actions, never memory content, so a forgotten memory cannot
 survive in a commit message. `purge()` rewrites history to remove a file from every commit.
+
+Git normally starts `git maintenance run --auto --detach` after a commit. That process outlives the
+commit and moves objects around outside the store's lock: a backup could miss objects, and a repack
+could write an erased memory into a new pack. So automatic maintenance is off, here and in the
+store's own git config, and `commit` does the upkeep itself, in the foreground.
 """
 
 from __future__ import annotations
@@ -9,7 +14,9 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 _ENV = {
@@ -23,6 +30,14 @@ _ENV = {
 GITIGNORE = "index.sqlite\nindex.sqlite-*\n.lock\n.journal\n.forget-key\nbackups.json\n*.rkb\n*.part\n*.tmp\n"
 TIMEOUT = 60  # seconds; no single read or commit should ever take this long
 REWRITE_TIMEOUT = 900
+LOOSE_LIMIT = 2000  # loose objects before `commit` packs them
+PATIENCE = 10.0  # seconds to wait for someone else's maintenance
+OURS = b"recall-kit\n"  # what git itself leaves in the lock file is empty
+STALE = 3600.0  # a maintenance lock this old was left by a git that was killed
+
+
+class GitBusy(RuntimeError):
+    pass
 
 
 def _env() -> dict[str, str]:
@@ -36,6 +51,7 @@ class GitRepo:
         self.root = root
         if shutil.which("git") is None:
             raise RuntimeError("git is required (recall-kit versions the store with git)")
+        self._quiet = 0
         self._logs: tuple[str, dict[str, list[dict[str, str]]]] | None = None
 
     def _git(
@@ -43,7 +59,14 @@ class GitRepo:
     ) -> subprocess.CompletedProcess[bytes]:
         try:
             return subprocess.run(
-                ["git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                [
+                    "git",
+                    *("-c", "commit.gpgsign=false"),
+                    *("-c", "core.hooksPath=/dev/null"),
+                    *("-c", "maintenance.auto=false"),
+                    *("-c", "gc.auto=0"),
+                    *args,
+                ],
                 cwd=self.root,
                 env=env or _env(),
                 input=data,
@@ -67,6 +90,7 @@ class GitRepo:
     def ensure(self) -> None:
         ignore = self.root / ".gitignore"
         if (self.root / ".git").exists():
+            self._own_config()
             have = ignore.read_text() if ignore.exists() else ""
             missing = [ln for ln in GITIGNORE.splitlines() if ln not in have.splitlines()]
             if missing:  # a store made by an older version
@@ -75,16 +99,94 @@ class GitRepo:
                 self._run("commit", "-q", "-m", "update .gitignore", "--", ".gitignore")
             return
         self._run("init", "-q", "-b", "main")
+        self._own_config()
         ignore.write_text(GITIGNORE)
         self._run("add", ".gitignore")
         self._run("commit", "-q", "-m", "init recall-kit store")
+
+    def _own_config(self) -> None:
+        """For git commands a person runs in the store by hand. A choice they made there stays."""
+        config = self.root / ".git" / "config"
+        if config.exists() and "[maintenance]" not in config.read_text():
+            self._run("config", "maintenance.auto", "false")
+            self._run("config", "gc.auto", "0")
 
     def commit(self, message: str) -> str:
         self._run("add", "-A")
         if not self._run("status", "--porcelain"):
             return self.head()
         self._run("commit", "-q", "-m", message)
+        self._upkeep()
         return self.head()
+
+    def _upkeep(self) -> None:
+        """Pack loose objects now and then. The commit is already safe, so this may fail."""
+        # objects are spread evenly over 256 directories; one of them is a fair sample
+        sample = self.root / ".git" / "objects" / "17"
+        loose = len(list(sample.iterdir())) * 256 if sample.is_dir() else 0
+        if loose < LOOSE_LIMIT and LOOSE_LIMIT > 0:
+            return
+        try:
+            with self.quiet(required=False):
+                self._run("gc", "-q", check=False, timeout=REWRITE_TIMEOUT)
+        except RuntimeError:
+            pass
+
+    @contextmanager
+    def quiet(self, *, required: bool = True) -> Iterator[None]:
+        """Hold git's own maintenance lock, so no `git maintenance` (the person's, a scheduled one, an
+        older recall-kit's) starts meanwhile. Waits for one that is running. Then it raises, or goes
+        on without the lock if the caller can cope. Call with the store's lock held."""
+        if self._quiet:
+            self._quiet += 1
+            try:
+                yield
+            finally:
+                self._quiet -= 1
+            return
+        lock, held = self.root / ".git" / "objects" / "maintenance.lock", False
+        deadline = time.monotonic() + PATIENCE
+        while not held:
+            try:
+                fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(OURS)
+                held = True
+            except FileExistsError:
+                try:
+                    # ours is only ever taken under the store's lock, which the caller holds now, so
+                    # one that is still there belongs to a recall-kit that was killed
+                    if lock.read_bytes() == OURS or time.time() - lock.stat().st_mtime > STALE:
+                        lock.unlink(missing_ok=True)
+                        continue
+                except FileNotFoundError:  # released just now
+                    continue
+                if time.monotonic() > deadline:
+                    if required:
+                        raise GitBusy(
+                            "git maintenance is running in the store, so nothing was changed; try again"
+                            f" (if none is running, delete {lock})"
+                        ) from None
+                    break
+                time.sleep(0.05)
+        self._quiet = 1 if held else 0
+        try:
+            yield
+        finally:
+            if held:
+                self._quiet = 0
+                lock.unlink(missing_ok=True)
+
+    def refs(self) -> str:
+        return self._run("show-ref", "--head", check=False)
+
+    def problem(self) -> str | None:
+        """Is every object of the history there and readable? None, or what git says is wrong."""
+        proc = self._git("fsck", "--full", "--no-dangling", "--no-progress", timeout=REWRITE_TIMEOUT)
+        if proc.returncode == 0 and self.refs():
+            return None
+        said = (proc.stderr + proc.stdout).decode(errors="replace").strip().splitlines()
+        return said[0] if said else "it has no commits"
 
     def head(self) -> str:
         return self._run("rev-parse", "HEAD")

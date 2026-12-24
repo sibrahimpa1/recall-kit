@@ -379,7 +379,8 @@ def demo(store: MemoryStore, *, reset: bool = False) -> dict[str, Any]:
         for query, start in SAMPLE_CHECKS:
             want = next((i for text, i in find.items() if start and text.startswith(start)), None)
             tuning.add_check(store, query, want, actor="you")
-        store.git.commit("demo data")
+        with store.lock():
+            store.git.commit("demo data")
     stats = store.stats()
     return {
         "home": str(store.home),

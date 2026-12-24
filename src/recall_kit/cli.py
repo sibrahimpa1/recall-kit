@@ -542,10 +542,13 @@ def backup_restore(
     forgotten: Annotated[
         Path | None, typer.Option(help="tombstones.jsonl kept elsewhere: do not bring these back")
     ] = None,
+    without_history: Annotated[
+        bool, typer.Option("--without-history", help="Only the files, if the git history is damaged")
+    ] = False,
 ) -> None:
-    """Decrypt, extract, verify hashes, drop what was forgotten, rebuild the index, run doctor."""
+    """Decrypt, extract, verify hashes and git history, drop what was forgotten, rebuild the index, run doctor."""
     try:
-        _out(backup.restore(file, to, force=force, forgotten=forgotten))
+        _out(backup.restore(file, to, force=force, forgotten=forgotten, without_history=without_history))
     except backup.BackupError as exc:
         _fail(exc)
 

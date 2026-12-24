@@ -76,7 +76,12 @@ You can also edit the markdown files by hand (in an editor or Obsidian). Then ru
 
 Backups are tar.gz archives of the store (files and the full git history), encrypted with
 AES-256-GCM. The key is derived from `RECALL_BACKUP_PASSPHRASE` with scrypt. A manifest of SHA-256
-hashes inside the archive is checked on every restore.
+hashes inside the archive is checked on every restore. The git history is checked for missing objects
+before it is archived and after it is unpacked. If one is missing, no backup is written, and a damaged
+backup is not restored; `rk backup restore --without-history` saves its current files.
+
+Automatic git maintenance is turned off in the store, because it runs outside the store's lock.
+recall-kit packs the history itself. Leave `maintenance.auto` and `gc.auto` in `.git/config` as they are.
 
 ```bash
 rk backup create --out backups                       # nightly via cron
